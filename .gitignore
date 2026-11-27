@@ -1,0 +1,5 @@
+# Script output can contain tenant data (user names, mailbox sizes). Never commit it.
+*.csv
+*.html
+*.log
+.DS_Store
