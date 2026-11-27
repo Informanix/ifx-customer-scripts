@@ -14,6 +14,7 @@ Scripts are grouped by vendor, one folder per script.
 
 | Vendor | Script | What it gathers |
 | --- | --- | --- |
+| Microsoft | [entra-account-review](microsoft/entra-account-review/) | All current Entra user accounts, guest/member types and successful sign-in activity for inactivity reviews |
 | Rubrik | [m365-sizing](rubrik/m365-sizing/) | Microsoft 365 usage (Exchange, OneDrive, SharePoint) for sizing Rubrik protection |
 
 ```

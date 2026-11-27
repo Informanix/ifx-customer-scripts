@@ -1,0 +1,1 @@
+@{ RootModule='Microsoft.Graph.Authentication.psm1'; ModuleVersion='999.0.0'; GUID='5272680c-5db0-4523-a50e-59e046c503dd'; FunctionsToExport=@('Connect-MgGraph','Get-MgContext','Invoke-MgGraphRequest','Disconnect-MgGraph') }

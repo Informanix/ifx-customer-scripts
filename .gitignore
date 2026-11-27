@@ -3,3 +3,9 @@
 *.html
 *.log
 .DS_Store
+
+# Entra account exports include identity and sign-in information.
+EntraExports/
+accounts.raw.json
+accounts.partial.raw.json
+summary.json
