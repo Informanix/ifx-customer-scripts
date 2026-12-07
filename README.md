@@ -1,21 +1,27 @@
 # Informanix customer scripts
 
-Scripts that Informanix customers run in their own environment to gather the
-information we need for sizing, scoping and assessments.
+Scripts that Informanix customers run in their own environment, either to gather
+the information we need for sizing, scoping and assessments, or to configure a
+service we are deploying.
 
-Each script runs under your own account, reads only what its README lists, and
-writes its results to files on the machine you run it from. Nothing is sent to
-Informanix automatically: you review the output and send it to your Informanix
-contact yourself.
+Each script runs under your own account and does only what its README lists.
+Nothing is sent to Informanix automatically.
+
+- **Gathering scripts** only read data and write their results to files on the
+  machine you run them from. You review the output and send it to your Informanix
+  contact yourself.
+- **Configuration scripts** change settings. They are marked in the table below and
+  preview their changes by default.
 
 ## Scripts
 
 Scripts are grouped by vendor, one folder per script.
 
-| Vendor | Script | What it gathers |
+| Vendor | Script | What it does |
 | --- | --- | --- |
 | Microsoft | [entra-account-review](microsoft/entra-account-review/) | All current Entra user accounts, guest/member types and successful sign-in activity for inactivity reviews |
 | Rubrik | [m365-sizing](rubrik/m365-sizing/) | Microsoft 365 usage (Exchange, OneDrive, SharePoint) for sizing Rubrik protection |
+| Zscaler | [dlp-storage-firewall](zscaler/dlp-storage-firewall/) | **Changes settings.** Adds the Azure storage firewall rules that Zscaler DLP incident forwarding and Workflow Automation need |
 
 ```
 <vendor>/
@@ -27,8 +33,8 @@ Scripts are grouped by vendor, one folder per script.
 ## Running a script
 
 1. Open the script's folder and read its README for prerequisites and permissions.
-2. Download the script, review it, and run it from a PowerShell prompt.
-3. Send the output file named in the README to your Informanix contact.
+2. Download the script, review it, and run it from the shell its README names.
+3. If the README names an output file, send it to your Informanix contact.
 
 If PowerShell blocks the script with an execution policy error, allow it for the
 current session only:
