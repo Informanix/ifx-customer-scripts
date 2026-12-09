@@ -52,7 +52,7 @@ Before running it, check that the script matches the published version:
 (Get-FileHash .\Check-NemesIIS.ps1 -Algorithm SHA256).Hash
 ```
 
-Expected for this version: `C645C2D0A35AAAED518234B653C203CE4D49C0F127CDECB5E28F51DDB86C0199`
+Expected for this version: `0AE8D64E6114E812E03FCB43CAC9075E14E2156284DCB0C7E16127A051C0B1F9`
 
 If the hash differs, do not run the file. Download it again from this repository.
 
@@ -154,12 +154,19 @@ single pass) and the before/after-fix timing were tested against sample IIS log
 lines. A full run with mocked Windows data produced both verdicts, the HTML report,
 a formula-guarded CSV, the new severity rules and error coverage findings.
 
-Live run (2026-12-09), Windows Server 2025 Standard Evaluation (26100.32230),
-Windows PowerShell 5.1, elevated, IIS without the ASP.NET role service, December
-update not installed: completed in 19 seconds with no script errors; all four
-`System.Web.dll` copies (4.8.9316.0) correctly reported below the fixed build;
-verdict LIKELY NOT EXPOSED. Not yet run live with the ASP.NET role service
-installed, after patching, or with exploit artifacts present.
+Live runs (2026-12-09) on Windows Server 2025 Standard Evaluation (26100.32230),
+Windows PowerShell 5.1, elevated, December update not installed:
+
+| Server state | Result |
+| --- | --- |
+| IIS without the ASP.NET role service | LIKELY NOT EXPOSED; all four `System.Web.dll` copies (4.8.9316.0) reported below the fixed build; 19 seconds; no script errors |
+| ASP.NET role service just added, Windows servicing still busy | Feature query timed out after 2 minutes and was reported as a coverage gap; the IIS registry fallback found the role service; VULNERABLE |
+| ASP.NET role service installed | VULNERABLE; NO INDICATORS FOUND; missing IIS site logs reported as a coverage gap; 6.5 seconds; HTML report opened automatically |
+
+Not yet run live after patching (VULNERABLE UNTIL RESTART, NOT VULNERABLE), with
+exploit artifacts present, or on Server 2016 / 2019 / 2022. The fixed builds above
+are from third-party summaries and have not been checked against Microsoft's KB
+file information.
 
 ## References
 

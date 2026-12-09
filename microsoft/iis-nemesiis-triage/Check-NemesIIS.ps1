@@ -305,7 +305,7 @@ elseif ($patchState -eq 'NoFix') {
     $exposure = 'VULNERABLE'; $exposureWhy = "No fix exists for this OS.$w3svcNote"
 }
 elseif ($patchState -eq 'Unpatched') {
-    $exposure = 'VULNERABLE'; $exposureWhy = "$unpatched System.Web.dll copy/copies below the fixed build.$w3svcNote"
+    $exposure = 'VULNERABLE'; $exposureWhy = "$unpatched System.Web.dll $(if ($unpatched -eq 1) { 'copy is' } else { 'copies are' }) below the fixed build.$w3svcNote"
     if ($rebootPending) { $exposureWhy += ' A restart is pending: the update may be staged - restart, then run this again.' }
 }
 elseif ($patchState -eq 'Patched' -and $rebootPending) {
