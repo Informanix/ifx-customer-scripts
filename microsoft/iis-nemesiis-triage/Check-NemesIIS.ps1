@@ -134,14 +134,43 @@ if ($w3svc) {
     Add-Finding Exposure Info 'IIS' 'W3SVC (IIS web service) is not installed.'
 }
 
-$aspState = 'Unknown'
-if (Get-Command Get-WindowsFeature) {
-    $feat = @(Get-WindowsFeature -Name Web-Asp-Net45, Web-Asp-Net)
-    if ($feat.Count) { $aspState = if (@($feat | Where-Object Installed).Count) { 'Installed' } else { 'NotInstalled' } }
+# Get-WindowsFeature / Get-WindowsOptionalFeature query Windows servicing and can hang while an
+# update is installing or a restart is pending. Run them in a background job with a time limit.
+function Invoke-WithTimeout {
+    param([scriptblock]$Block, [int]$Seconds = 120)
+    $job = Start-Job -ScriptBlock $Block
+    if (Wait-Job $job -Timeout $Seconds) {
+        $result = @(Receive-Job $job)
+        Remove-Job $job -Force
+        return ,$result
+    }
+    Stop-Job $job; Remove-Job $job -Force
+    return $null
 }
-if ($aspState -eq 'Unknown' -and $isAdmin) {
-    $of = @('IIS-ASPNET45', 'IIS-ASPNET' | ForEach-Object { Get-WindowsOptionalFeature -Online -FeatureName $_ })
-    if ($of.Count) { $aspState = if (@($of | Where-Object { "$($_.State)" -eq 'Enabled' }).Count) { 'Installed' } else { 'NotInstalled' } }
+
+$aspState = 'Unknown'
+$featureTimedOut = $false
+if ($w3svc) {
+    Write-Host 'Checking the ASP.NET feature (up to 2 minutes; Windows servicing can be slow)...' -ForegroundColor Gray
+    if (Get-Command Get-WindowsFeature) {
+        $feat = Invoke-WithTimeout { Get-WindowsFeature -Name Web-Asp-Net45, Web-Asp-Net | Select-Object Name, Installed }
+        if ($null -eq $feat) { $featureTimedOut = $true }
+        elseif ($feat.Count) { $aspState = if (@($feat | Where-Object Installed).Count) { 'Installed' } else { 'NotInstalled' } }
+    }
+    elseif ($isAdmin) {
+        $of = Invoke-WithTimeout { 'IIS-ASPNET45', 'IIS-ASPNET' | ForEach-Object { Get-WindowsOptionalFeature -Online -FeatureName $_ } | Select-Object FeatureName, @{ n = 'State'; e = { "$($_.State)" } } }
+        if ($null -eq $of) { $featureTimedOut = $true }
+        elseif ($of.Count) { $aspState = if (@($of | Where-Object State -eq 'Enabled').Count) { 'Installed' } else { 'NotInstalled' } }
+    }
+    if ($aspState -eq 'Unknown') {
+        # Fallback: IIS records installed components in the registry. Used only to confirm ASP.NET is
+        # present; a missing value is not treated as proof that it is absent.
+        $comp = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\InetStp\Components'
+        if ($comp.ASPNET45 -eq 1 -or $comp.ASPNET -eq 1) { $aspState = 'Installed' }
+    }
+    if ($featureTimedOut) {
+        Add-Finding Coverage Info 'ASP.NET' 'The Windows feature query timed out after 2 minutes (Windows servicing busy, often while an update installs or a restart is pending). ASP.NET state taken from the IIS registry where possible.'
+    }
 }
 if ($w3svc) {
     switch ($aspState) {

@@ -52,7 +52,7 @@ Before running it, check that the script matches the published version:
 (Get-FileHash .\Check-NemesIIS.ps1 -Algorithm SHA256).Hash
 ```
 
-Expected for this version: `ACD59734263B429A2A3EE322DC874FBDCDAF9495D3B4B416A5AAE5257592C48F`
+Expected for this version: `0DBE957779EDD5AF25C79ABDAE7679AB17EE22F1620121295496D1A3C61338AA`
 
 If the hash differs, do not run the file. Download it again from this repository.
 
