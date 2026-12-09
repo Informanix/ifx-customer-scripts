@@ -34,6 +34,7 @@
 
 .PARAMETER NoLaunch
     Do not open the HTML report when finished (for RMM or other unattended runs).
+    When it does open, it opens through Explorer so the browser does not run as Administrator.
 
 .EXAMPLE
     .\Check-NemesIIS.ps1
@@ -78,6 +79,27 @@ function Get-EventDataMap {
     $map
 }
 
+# Every cmdlet runs with SilentlyContinue so one failed check does not stop the rest.
+# To keep a failed check from looking like a clean result, unexpected errors are collected
+# per section and reported as coverage gaps. Expected "nothing there" errors are ignored.
+$ExpectedErrors = 'NoMatchingEventsFound|NoMatchingLogsFound|PathNotFound|ItemNotFound|NoServiceFoundForGivenName|CommandNotFoundException|Modules_ModuleNotFound'
+$script:ErrorMark = if ($Error.Count) { $Error[0] } else { $null }
+
+function Register-SectionErrors {
+    param([string]$Section)
+    $new = @()
+    foreach ($er in $Error) {
+        if ($null -ne $script:ErrorMark -and [object]::ReferenceEquals($er, $script:ErrorMark)) { break }
+        $new += $er
+    }
+    $script:ErrorMark = if ($Error.Count) { $Error[0] } else { $null }
+    $bad = @($new | Where-Object { "$($_.FullyQualifiedErrorId)" -notmatch $ExpectedErrors })
+    if ($bad.Count) {
+        $msgs = ($bad | ForEach-Object { "$($_.Exception.Message)".Trim() } | Select-Object -Unique -First 3) -join ' || '
+        Add-Finding Coverage Info $Section "$($bad.Count) unexpected error(s) while checking this part - its results may be incomplete." $msgs
+    }
+}
+
 function Write-Section {
     param([string]$Title)
     Write-Host "`n--- $Title ---" -ForegroundColor Cyan
@@ -112,20 +134,64 @@ if ($w3svc) {
     Add-Finding Exposure Info 'IIS' 'W3SVC (IIS web service) is not installed.'
 }
 
-$aspState = 'Unknown'
-if (Get-Command Get-WindowsFeature) {
-    $feat = @(Get-WindowsFeature -Name Web-Asp-Net45, Web-Asp-Net)
-    if ($feat.Count) { $aspState = if (@($feat | Where-Object Installed).Count) { 'Installed' } else { 'NotInstalled' } }
+# Get-WindowsFeature / Get-WindowsOptionalFeature query Windows servicing and can hang while an
+# update is installing or a restart is pending. Run them in a background job with a time limit.
+function Invoke-WithTimeout {
+    param([scriptblock]$Block, [int]$Seconds = 120)
+    $job = Start-Job -ScriptBlock $Block
+    if (Wait-Job $job -Timeout $Seconds) {
+        $result = @(Receive-Job $job)
+        Remove-Job $job -Force
+        return ,$result
+    }
+    Stop-Job $job; Remove-Job $job -Force
+    return $null
 }
-if ($aspState -eq 'Unknown' -and $isAdmin) {
-    $of = @('IIS-ASPNET45', 'IIS-ASPNET' | ForEach-Object { Get-WindowsOptionalFeature -Online -FeatureName $_ })
-    if ($of.Count) { $aspState = if (@($of | Where-Object { "$($_.State)" -eq 'Enabled' }).Count) { 'Installed' } else { 'NotInstalled' } }
+
+# Two different features are both called "ASP.NET 4.8" in Server Manager:
+#  - Web-Asp-Net45 / Web-Asp-Net: IIS role service (Web Server > Application Development > ASP.NET).
+#    This is what makes IIS run ASP.NET pages, and what the exposure answer is based on.
+#  - NET-Framework-45-ASPNET: .NET Framework feature, installed by default on Windows Server.
+#    It does not by itself let IIS run ASP.NET pages. Reported for context only.
+$aspState = 'Unknown'
+$fwAspNet = $null
+$featureTimedOut = $false
+if ($w3svc) {
+    Write-Host 'Checking the ASP.NET feature (up to 2 minutes; Windows servicing can be slow)...' -ForegroundColor Gray
+    if (Get-Command Get-WindowsFeature) {
+        $feat = Invoke-WithTimeout { Get-WindowsFeature -Name Web-Asp-Net45, Web-Asp-Net, NET-Framework-45-ASPNET | Select-Object Name, Installed }
+        if ($null -eq $feat) { $featureTimedOut = $true }
+        else {
+            $role = @($feat | Where-Object { $_.Name -like 'Web-Asp-Net*' })
+            if ($role.Count) { $aspState = if (@($role | Where-Object Installed).Count) { 'Installed' } else { 'NotInstalled' } }
+            $fw = @($feat | Where-Object Name -eq 'NET-Framework-45-ASPNET')
+            if ($fw.Count) { $fwAspNet = [bool]$fw[0].Installed }
+        }
+    }
+    elseif ($isAdmin) {
+        $of = Invoke-WithTimeout { 'IIS-ASPNET45', 'IIS-ASPNET' | ForEach-Object { Get-WindowsOptionalFeature -Online -FeatureName $_ } | Select-Object FeatureName, @{ n = 'State'; e = { "$($_.State)" } } }
+        if ($null -eq $of) { $featureTimedOut = $true }
+        elseif ($of.Count) { $aspState = if (@($of | Where-Object State -eq 'Enabled').Count) { 'Installed' } else { 'NotInstalled' } }
+    }
+    if ($aspState -eq 'Unknown') {
+        # Fallback: IIS records installed components in the registry. Used only to confirm ASP.NET is
+        # present; a missing value is not treated as proof that it is absent.
+        $comp = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\InetStp\Components'
+        if ($comp.ASPNET45 -eq 1 -or $comp.ASPNET -eq 1) { $aspState = 'Installed' }
+    }
+    if ($featureTimedOut) {
+        Add-Finding Coverage Info 'ASP.NET' 'The Windows feature query timed out after 2 minutes (Windows servicing busy, often while an update installs or a restart is pending). ASP.NET state taken from the IIS registry where possible.'
+    }
 }
 if ($w3svc) {
     switch ($aspState) {
-        'Installed'    { Add-Finding Exposure Info 'ASP.NET' 'ASP.NET is installed in IIS.' }
-        'NotInstalled' { Add-Finding Exposure Info 'ASP.NET' 'ASP.NET is not installed in IIS.' }
-        default        { Add-Finding Coverage Info 'ASP.NET' 'Could not determine whether ASP.NET is installed in IIS - assuming it is.' }
+        'Installed'    { Add-Finding Exposure Info 'ASP.NET' 'The IIS ASP.NET role service is installed (Web Server > Application Development > ASP.NET; Web-Asp-Net45 / Web-Asp-Net).' }
+        'NotInstalled' { Add-Finding Exposure Info 'ASP.NET' 'The IIS ASP.NET role service is not installed (Web Server > Application Development > ASP.NET; Web-Asp-Net45 / Web-Asp-Net).' }
+        default        { Add-Finding Coverage Info 'ASP.NET' 'Could not determine whether the IIS ASP.NET role service is installed - assuming it is.' }
+    }
+    if ($null -ne $fwAspNet) {
+        $fwState = if ($fwAspNet) { 'is installed' } else { 'is not installed' }
+        Add-Finding Exposure Info 'ASP.NET' "The .NET Framework 'ASP.NET 4.8' feature (NET-Framework-45-ASPNET) $fwState. This is a separate feature from the IIS role service, installed by default on Windows Server; on its own it does not let IIS run ASP.NET pages."
     }
 }
 
@@ -139,6 +205,8 @@ $kbMap = @{
     20348 = @('KB5137287', 'KB5137284')   # Server 2022
     26100 = @('KB5137282')                # Server 2025 / Win11 24H2
     26200 = @('KB5137282')                # Win11 25H2
+    26300 = @('KB5137299')                # Win11 26H2
+    28000 = @('KB5137297', 'KB5138063')   # Win11 26H1
 }
 $fixed20 = @{ 14393 = 8990; 17763 = 9077 }   # 2.0 (.NET 3.5) System.Web threshold depends on the OS
 $fixed20Default = 9192
@@ -152,6 +220,7 @@ $swPaths = @(
     "$env:SystemRoot\assembly\GAC_*\System.Web\*\System.Web.dll"
 )
 $unpatched = 0; $checked = 0
+$belowFixed = [ordered]@{}   # "version|label" -> list of paths
 foreach ($f in @(Get-ChildItem -Path $swPaths -File)) {
     $vi = $f.VersionInfo
     $maj = $vi.FileMajorPart; $min = $vi.FileMinorPart; $bld = $vi.FileBuildPart; $rev = $vi.FilePrivatePart
@@ -167,9 +236,16 @@ foreach ($f in @(Get-ChildItem -Path $swPaths -File)) {
     if ($null -eq $need) { continue }
     $checked++
     if ($cmp -lt $need) {
-        Add-Finding Exposure High 'Patch' "System.Web.dll $maj.$min.$bld.$rev is below fixed build $label" $f.FullName
+        $key = "$maj.$min.$bld.$rev|$label"
+        if (-not $belowFixed.Contains($key)) { $belowFixed[$key] = New-Object System.Collections.Generic.List[string] }
+        $belowFixed[$key].Add($f.FullName)
         $unpatched++
     }
+}
+foreach ($key in $belowFixed.Keys) {
+    $ver, $lbl = $key -split '\|', 2
+    $paths = $belowFixed[$key]
+    Add-Finding Exposure High 'Patch' "System.Web.dll $ver is below fixed build $lbl ($($paths.Count) cop$(if ($paths.Count -eq 1) { 'y' } else { 'ies' }))" ($paths -join ' | ')
 }
 
 $patchState = if ($noFixOs) { 'NoFix' } elseif ($checked -eq 0) { 'Unknown' } elseif ($unpatched -gt 0) { 'Unpatched' } else { 'Patched' }
@@ -187,7 +263,8 @@ if ($rebootPending) { Add-Finding Exposure Medium 'Restart' 'Windows reports a r
 $installTime = $null
 if ($kbMap.ContainsKey($build)) {
     $kbs = $kbMap[$build]
-    $setupEv = @(Get-WinEvent -FilterHashtable @{ LogName = 'Setup'; Id = 2 } | Where-Object { $_.Message -match ($kbs -join '|') -and $_.Message -match 'Installed' })
+    # Setup event 2 = package state change. Match on the KB number only, so it works on any OS language.
+    $setupEv = @(Get-WinEvent -FilterHashtable @{ LogName = 'Setup'; Id = 2 } | Where-Object { $_.Message -match ($kbs -join '|') })
     if ($setupEv.Count) {
         $installTime = ($setupEv | Sort-Object TimeCreated | Select-Object -Last 1).TimeCreated
     } else {
@@ -219,15 +296,16 @@ if (-not $w3svc) {
     if ($patchState -in 'Unpatched', 'NoFix') { $exposureWhy += ' .NET Framework is unpatched - install the update anyway.' }
 }
 elseif ($aspState -eq 'NotInstalled') {
-    $exposure = 'NOT EXPOSED'
-    $exposureWhy = 'IIS has no ASP.NET feature installed.'
+    # Inference: public reporting implies the ASP.NET feature is required, but Microsoft has not stated it.
+    $exposure = 'LIKELY NOT EXPOSED'
+    $exposureWhy = 'IIS does not have the ASP.NET role service installed (Web-Asp-Net45 / Web-Asp-Net). Public reporting implies it is required for the exploit; Microsoft has not confirmed it.'
     if ($patchState -in 'Unpatched', 'NoFix') { $exposureWhy += ' .NET Framework is unpatched - install the update before ASP.NET is ever added.' }
 }
 elseif ($patchState -eq 'NoFix') {
     $exposure = 'VULNERABLE'; $exposureWhy = "No fix exists for this OS.$w3svcNote"
 }
 elseif ($patchState -eq 'Unpatched') {
-    $exposure = 'VULNERABLE'; $exposureWhy = "$unpatched System.Web.dll copy/copies below the fixed build.$w3svcNote"
+    $exposure = 'VULNERABLE'; $exposureWhy = "$unpatched System.Web.dll $(if ($unpatched -eq 1) { 'copy is' } else { 'copies are' }) below the fixed build.$w3svcNote"
     if ($rebootPending) { $exposureWhy += ' A restart is pending: the update may be staged - restart, then run this again.' }
 }
 elseif ($patchState -eq 'Patched' -and $rebootPending) {
@@ -239,6 +317,8 @@ elseif ($patchState -eq 'Patched') {
 else {
     $exposure = 'UNKNOWN'; $exposureWhy = 'System.Web.dll versions could not be read.'
 }
+
+Register-SectionErrors 'Errors: exposure checks'
 
 # ===========================================================================
 # PART 2 - EXPLOITATION: was it attacked, and is there evidence on the host?
@@ -271,20 +351,27 @@ $logPatterns = [ordered]@{
 }
 $weakPatterns = @('Very long padding path (250+ chars)')
 
-$logFiles = @()
-foreach ($d in $logDirs)   { $logFiles += @(Get-ChildItem $d -Recurse -File -Filter *.log | Where-Object LastWriteTime -ge $Since) }
-if (Test-Path $httpErrDir) { $logFiles += @(Get-ChildItem $httpErrDir -File -Filter *.log | Where-Object LastWriteTime -ge $Since) }
+$w3cFiles = @()
+foreach ($d in $logDirs) { $w3cFiles += @(Get-ChildItem $d -Recurse -File -Filter *.log | Where-Object LastWriteTime -ge $Since) }
+$errFiles = @()
+if (Test-Path $httpErrDir) { $errFiles = @(Get-ChildItem $httpErrDir -File -Filter *.log | Where-Object LastWriteTime -ge $Since) }
+$logFiles = @($w3cFiles) + @($errFiles)
 
 Add-Finding Attempt Info 'Logs' ("Scanning {0} log file(s) in: {1}" -f $logFiles.Count, ((@($logDirs) + $httpErrDir) -join '; '))
-if ($w3svc -and $logFiles.Count -eq 0) { Add-Finding Coverage Medium 'Logs' 'No IIS/HTTPERR logs in the window - logging may be off or relocated. Exploit attempts cannot be ruled out.' }
+if ($w3svc -and $w3cFiles.Count -eq 0) {
+    Add-Finding Coverage Medium 'Logs' 'No IIS site (W3C) logs in the window - the site may not have served any requests, or logging is off or relocated. Exploit requests that reached IIS cannot be checked; only HTTPERR (requests rejected by HTTP.sys) was searched.'
+}
 
 # IIS W3C and HTTPERR lines start with a UTC date and time.
 $fixUtc = if ($fixEffective) { $fixEffective.ToUniversalTime() } else { $null }
 $inv = [Globalization.CultureInfo]::InvariantCulture
 $utcStyle = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
 
+# Read each log file once with all patterns, then sort the matching lines by pattern in memory.
+$allHits = @($logFiles | Select-String -Pattern @($logPatterns.Values) -Encoding UTF8)
 foreach ($name in $logPatterns.Keys) {
-    $hits = @($logFiles | Select-String -Pattern $logPatterns[$name] -Encoding UTF8)
+    $pat = $logPatterns[$name]
+    $hits = @($allHits | Where-Object { $_.Line -match $pat })
     if (-not $hits.Count) { continue }
 
     $times = foreach ($h in $hits) {
@@ -311,6 +398,7 @@ foreach ($name in $logPatterns.Keys) {
     }
 }
 
+Register-SectionErrors 'Errors: log search'
 Write-Section 'PART 2b - Evidence on the host'
 
 # --- Files ---
@@ -344,11 +432,16 @@ foreach ($d in Get-ChildItem "$env:SystemRoot\Microsoft.NET\Framework*\v*\Tempor
     if ($n -gt 0) { Add-Finding Host Info 'Temp ASP.NET' "$n new compiled file(s) under $($d.FullName) - normal after patching or restarts; compare against deployment times." }
 }
 
+Register-SectionErrors 'Errors: file checks'
+
 # --- Process creation history (w3wp.exe as parent) ---
 $suspectChildren = 'cmd.exe', 'powershell.exe', 'pwsh.exe', 'vbc.exe', 'csc.exe', 'whoami.exe', 'hostname.exe',
                    'ipconfig.exe', 'tasklist.exe', 'netstat.exe', 'net.exe', 'net1.exe', 'route.exe', 'certutil.exe',
                    'findstr.exe', 'systeminfo.exe', 'rundll32.exe', 'mshta.exe', 'bitsadmin.exe', 'curl.exe'
 $compilers = 'vbc.exe', 'csc.exe'
+# Discovery tools seen directly under w3wp.exe in NemesIIS exploitation. Legitimate web apps rarely start these.
+$discovery = 'whoami.exe', 'hostname.exe', 'ipconfig.exe', 'tasklist.exe', 'netstat.exe', 'net.exe', 'net1.exe',
+             'route.exe', 'systeminfo.exe', 'certutil.exe', 'findstr.exe', 'bitsadmin.exe'
 $iocCmd = 'NEMESIIS|o_[a-z0-9]{6}\.txt|set /a \d{8}-1|aliyuncs|GodPotato|gp\.exe|xmrig|machineKey|connectionString|AWS_SECRET_ACCESS_KEY|DecryptionKey'
 
 $sinceUtc = $Since.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
@@ -362,8 +455,9 @@ function Test-W3wpChild {
     $child = Split-Path $data[$ImageField] -Leaf
     $cmd   = $data['CommandLine']
     if ($child -in $suspectChildren -or $cmd -match $iocCmd) {
-        # Compiler runs are normal ASP.NET behaviour unless the command line carries an indicator.
-        $sev = if ($cmd -match $iocCmd -or $child -notin $compilers) { 'High' } else { 'Info' }
+        # High only for exploit-specific signs: an indicator in the command line or a discovery tool.
+        # Shells without an indicator can be legitimate apps (Medium); compiler runs are normal ASP.NET (Info).
+        $sev = if ($cmd -match $iocCmd -or $child -in $discovery) { 'High' } elseif ($child -in $compilers) { 'Info' } else { 'Medium' }
         $who = if ($data['User']) { " (user $($data['User']))" } else { '' }
         Add-Finding Host $sev "Process history ($Source)" "$($EventRecord.TimeCreated) w3wp.exe -> $child$who" $cmd
     }
@@ -371,6 +465,7 @@ function Test-W3wpChild {
 
 if ($isAdmin) {
     # Security 4688 (needs "Audit Process Creation"; command line needs the include-command-line policy)
+    if ($noFixOs) { Add-Finding Coverage Info 'Process history' '4688 events on Windows Server 2012 / 2012 R2 do not record the parent process name, so past w3wp.exe child processes cannot be checked from the Security log.' }
     $any4688 = Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4688; StartTime = $Since } -MaxEvents 1
     if (-not $any4688) { Add-Finding Coverage Info 'Process history' 'No 4688 events in window: process creation auditing is off, so past w3wp.exe child processes cannot be checked from the Security log.' }
     $xp4688 = "*[System[EventID=4688 and TimeCreated[@SystemTime>='$sinceUtc']]] and *[EventData[Data[@Name='ParentProcessName']='$w3wp64' or Data[@Name='ParentProcessName']='$w3wp32']]"
@@ -385,16 +480,20 @@ if ($isAdmin) {
     }
 }
 
+Register-SectionErrors 'Errors: process history'
+
 # --- Live processes ---
 $procs = Get-CimInstance Win32_Process
 $w3wpIds = @($procs | Where-Object Name -eq 'w3wp.exe' | ForEach-Object ProcessId)
 foreach ($p in $procs | Where-Object { $_.ParentProcessId -in $w3wpIds -and $_.Name -ne 'conhost.exe' }) {
-    $sev = if ($p.Name -in $suspectChildren -and $p.Name -notin $compilers) { 'High' } else { 'Medium' }
+    $sev = if ($p.CommandLine -match $iocCmd -or $p.Name -in $discovery) { 'High' } elseif ($p.Name -in $compilers) { 'Info' } else { 'Medium' }
     Add-Finding Host $sev 'Live process' "w3wp.exe child running now: $($p.Name) (PID $($p.ProcessId))" $p.CommandLine
 }
 foreach ($p in $procs | Where-Object { $_.Name -match 'xmrig|godpotato|^gp\.exe$|nukerat' -or $_.CommandLine -match 'stratum\+tcp|aliyuncs' }) {
     Add-Finding Host High 'Live process' "Suspicious process: $($p.Name) (PID $($p.ProcessId))" $p.CommandLine
 }
+
+Register-SectionErrors 'Errors: live processes'
 
 # --- Persistence ---
 $taskRoot = "$env:SystemRoot\System32\Tasks"
@@ -403,8 +502,16 @@ foreach ($task in Get-ScheduledTask) {
     try { if ($task.Date) { $reg = [datetime]$task.Date } } catch { }
     $file = Get-Item (Join-Path $taskRoot ($task.TaskPath.TrimStart('\') + $task.TaskName))
     $fileTime = if ($file) { $file.LastWriteTime } else { $null }
-    if (($reg -and $reg -ge $Since) -or ($fileTime -and $fileTime -ge $Since)) {
-        $act = ($task.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join '; '
+    $exes = @($task.Actions | ForEach-Object { "$($_.Execute)" } | Where-Object { $_ })
+    # Windows servicing rewrites built-in task files (\Microsoft\...) during updates, so for those a
+    # changed file alone is noise. They still count when newly registered in the window, or when an
+    # action runs something outside the Windows and Program Files folders.
+    $isBuiltIn = $task.TaskPath -like '\Microsoft\*'
+    $outside = @($exes | Where-Object { $_ -notmatch '^"?(%windir%|%systemroot%|C:\\Windows)\\(?!Temp\\)|^"?C:\\Program Files' }).Count -gt 0
+    $newReg = $reg -and $reg -ge $Since
+    $changed = $fileTime -and $fileTime -ge $Since -and (-not $isBuiltIn -or $outside)
+    if ($newReg -or $changed) {
+        $act = ($task.Actions | ForEach-Object { if ($_.Execute) { "$($_.Execute) $($_.Arguments)".Trim() } else { "COM handler $($_.ClassId)" } }) -join '; '
         Add-Finding Host Medium 'Scheduled task' "Task registered/changed in window: $($task.TaskPath)$($task.TaskName) (registered $reg, file modified $fileTime)" $act
     }
 }
@@ -412,12 +519,12 @@ foreach ($task in Get-ScheduledTask) {
 if ($isAdmin) {
     foreach ($e in Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4720; StartTime = $Since }) {
         $data = Get-EventDataMap $e
-        Add-Finding Host High 'New account' "$($e.TimeCreated) account created: $($data['TargetDomainName'])\$($data['TargetUserName']) by $($data['SubjectUserName'])"
+        Add-Finding Host Medium 'New account' "$($e.TimeCreated) account created: $($data['TargetDomainName'])\$($data['TargetUserName']) by $($data['SubjectUserName'])"
     }
     foreach ($e in Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4732; StartTime = $Since }) {
         $data = Get-EventDataMap $e
         if ($data['TargetUserName'] -match 'Administrators|Remote Desktop') {
-            Add-Finding Host High 'Group change' "$($e.TimeCreated) member added to $($data['TargetUserName']) by $($data['SubjectUserName'])" $data['MemberSid']
+            Add-Finding Host Medium 'Group change' "$($e.TimeCreated) member added to $($data['TargetUserName']) by $($data['SubjectUserName'])" $data['MemberSid']
         }
     }
 }
@@ -429,12 +536,15 @@ if ($w3svc) {
             $sig = Get-AuthenticodeSignature $img
             if ($sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
                 $f = Get-Item $img
-                $sev = if ($f.LastWriteTime -ge $Since -or $sig.Status -ne 'Valid') { 'High' } else { 'Info' }
+                $sev = if ($f.LastWriteTime -ge $Since -or $sig.Status -ne 'Valid') { 'Medium' } else { 'Info' }
                 Add-Finding Host $sev 'IIS module' "Non-Microsoft global module: $($m.Name) -> $img (signer: $($sig.SignerCertificate.Subject); status $($sig.Status); modified $($f.LastWriteTime))"
             }
         }
     } catch { Add-Finding Coverage Info 'IIS module' 'Could not enumerate IIS global modules (WebAdministration not available).' }
+    Add-Finding Coverage Info 'IIS module' 'Managed modules and handlers registered in web.config files are not checked - only native global modules are.'
 }
+
+Register-SectionErrors 'Errors: persistence checks'
 
 # --- Network indicators ---
 $iocDomain = 'kaquanhao.oss-cn-hongkong.aliyuncs.com'
@@ -446,6 +556,8 @@ if (Select-String -Path "$env:SystemRoot\System32\drivers\etc\hosts" -Pattern 'a
     Add-Finding Host Medium 'Hosts file' 'hosts file references aliyuncs.com'
 }
 
+Register-SectionErrors 'Errors: network checks'
+
 # ===========================================================================
 # Verdicts
 # ===========================================================================
@@ -456,11 +568,12 @@ $gaps     = @($Findings | Where-Object Category -eq 'Coverage')
 
 if ($hostHigh -gt 0) {
     $exploit = 'POSSIBLE COMPROMISE'
-    $exploitWhy = "$hostHigh high-severity indicator(s) on the host."
+    $exploitWhy = "$hostHigh exploit-specific indicator(s) on the host."
 }
 elseif ($attHigh -gt 0) {
     $exploit = 'TARGETED - NO HOST EVIDENCE FOUND'
-    $exploitWhy = "Exploit requests reached this server while it may have been vulnerable ($attHigh pattern(s)), but no host evidence was found."
+    $exploitWhy = "Exploit requests reached this server while it may have been vulnerable ($attHigh pattern(s)), but no exploit-specific evidence was found on the host."
+    if ($hostMed -gt 0) { $exploitWhy += " $hostMed host item(s) to review." }
 }
 elseif ($attMed + $hostMed -gt 0) {
     $exploit = 'NO STRONG INDICATORS - REVIEW ITEMS'
@@ -477,11 +590,12 @@ $exposureNext = switch ($exposure) {
     'VULNERABLE UNTIL RESTART' { 'Restart the server to activate the fix, then run this script again.' }
     'NOT VULNERABLE'           { 'No patch action needed.' }
     'NOT EXPOSED'              { 'Keep .NET Framework updated.' }
+    'LIKELY NOT EXPOSED'       { 'Install the Dec 8, 2026 .NET Framework update anyway and restart.' }
     default                    { 'Check the .NET Framework build manually against the MSRC guide.' }
 }
 $exploitNext = switch -Wildcard ($exploit) {
     'POSSIBLE COMPROMISE' { 'Isolate the server, preserve IIS logs, o_*.txt files and memory, and start incident response. Patching alone does not remove an attacker. If confirmed, rotate app pool and service credentials and regenerate ASP.NET machine keys.' }
-    'TARGETED*'           { 'Patching now stops new attempts but does not prove earlier ones failed. Close the coverage gaps listed below where possible and have the hits reviewed.' }
+    'TARGETED*'           { 'Patching now stops new attempts but does not prove earlier ones failed. Review the host items, close the coverage gaps where possible and have the hits reviewed.' }
     'NO STRONG*'          { 'Review the medium items; escalate any you cannot explain.' }
     default               { 'No action beyond patching. Absence of indicators is not proof the server is clean.' }
 }
@@ -496,7 +610,13 @@ $stamp    = Get-Date -Format 'yyyyMMdd-HHmm'
 $baseName = "NemesIIS-Triage-$env:COMPUTERNAME-$stamp"
 $csvPath  = Join-Path $OutputPath "$baseName.csv"
 $htmlPath = Join-Path $OutputPath "$baseName.html"
-$Findings | Export-Csv $csvPath -NoTypeInformation -Encoding UTF8
+# Excel runs a cell that starts with = + - or @ as a formula. Detail and Evidence can hold
+# attacker-controlled text (log lines, command lines, o_*.txt contents), so prefix those with a quote.
+$formulaStart = '^(\s*[=+\-@]|[\t\r])'
+$Findings | Select-Object Category, Severity, Check,
+    @{ Name = 'Detail';   Expression = { $_.Detail   -replace $formulaStart, '''$1' } },
+    @{ Name = 'Evidence'; Expression = { $_.Evidence -replace $formulaStart, '''$1' } } |
+    Export-Csv $csvPath -NoTypeInformation -Encoding UTF8
 
 function ConvertTo-Html-Safe { param([string]$Text) [System.Net.WebUtility]::HtmlEncode($Text) }
 
@@ -601,6 +721,8 @@ Write-Host "CSV data:    $csvPath"
 Write-Host 'The reports can contain file contents, command lines and paths from this server. Share them only through a secure channel.' -ForegroundColor Gray
 
 if (-not $NoLaunch -and [Environment]::UserInteractive) {
-    try { Invoke-Item -LiteralPath $htmlPath -ErrorAction Stop }
+    # Open through Explorer: from an elevated session, Explorer hands the file to the user's normal
+    # (non-elevated) shell, so the browser does not run as Administrator.
+    try { Start-Process -FilePath "$env:SystemRoot\explorer.exe" -ArgumentList ('"{0}"' -f $htmlPath) -ErrorAction Stop }
     catch { Write-Host "Could not open the report automatically (no browser on this server?). Copy $htmlPath to a workstation to view it." -ForegroundColor Yellow }
 }
