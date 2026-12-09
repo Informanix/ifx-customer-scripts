@@ -148,14 +148,25 @@ function Invoke-WithTimeout {
     return $null
 }
 
+# Two different features are both called "ASP.NET 4.8" in Server Manager:
+#  - Web-Asp-Net45 / Web-Asp-Net: IIS role service (Web Server > Application Development > ASP.NET).
+#    This is what makes IIS run ASP.NET pages, and what the exposure answer is based on.
+#  - NET-Framework-45-ASPNET: .NET Framework feature, installed by default on Windows Server.
+#    It does not by itself let IIS run ASP.NET pages. Reported for context only.
 $aspState = 'Unknown'
+$fwAspNet = $null
 $featureTimedOut = $false
 if ($w3svc) {
     Write-Host 'Checking the ASP.NET feature (up to 2 minutes; Windows servicing can be slow)...' -ForegroundColor Gray
     if (Get-Command Get-WindowsFeature) {
-        $feat = Invoke-WithTimeout { Get-WindowsFeature -Name Web-Asp-Net45, Web-Asp-Net | Select-Object Name, Installed }
+        $feat = Invoke-WithTimeout { Get-WindowsFeature -Name Web-Asp-Net45, Web-Asp-Net, NET-Framework-45-ASPNET | Select-Object Name, Installed }
         if ($null -eq $feat) { $featureTimedOut = $true }
-        elseif ($feat.Count) { $aspState = if (@($feat | Where-Object Installed).Count) { 'Installed' } else { 'NotInstalled' } }
+        else {
+            $role = @($feat | Where-Object { $_.Name -like 'Web-Asp-Net*' })
+            if ($role.Count) { $aspState = if (@($role | Where-Object Installed).Count) { 'Installed' } else { 'NotInstalled' } }
+            $fw = @($feat | Where-Object Name -eq 'NET-Framework-45-ASPNET')
+            if ($fw.Count) { $fwAspNet = [bool]$fw[0].Installed }
+        }
     }
     elseif ($isAdmin) {
         $of = Invoke-WithTimeout { 'IIS-ASPNET45', 'IIS-ASPNET' | ForEach-Object { Get-WindowsOptionalFeature -Online -FeatureName $_ } | Select-Object FeatureName, @{ n = 'State'; e = { "$($_.State)" } } }
@@ -174,9 +185,13 @@ if ($w3svc) {
 }
 if ($w3svc) {
     switch ($aspState) {
-        'Installed'    { Add-Finding Exposure Info 'ASP.NET' 'ASP.NET is installed in IIS.' }
-        'NotInstalled' { Add-Finding Exposure Info 'ASP.NET' 'ASP.NET is not installed in IIS.' }
-        default        { Add-Finding Coverage Info 'ASP.NET' 'Could not determine whether ASP.NET is installed in IIS - assuming it is.' }
+        'Installed'    { Add-Finding Exposure Info 'ASP.NET' 'The IIS ASP.NET role service is installed (Web Server > Application Development > ASP.NET; Web-Asp-Net45 / Web-Asp-Net).' }
+        'NotInstalled' { Add-Finding Exposure Info 'ASP.NET' 'The IIS ASP.NET role service is not installed (Web Server > Application Development > ASP.NET; Web-Asp-Net45 / Web-Asp-Net).' }
+        default        { Add-Finding Coverage Info 'ASP.NET' 'Could not determine whether the IIS ASP.NET role service is installed - assuming it is.' }
+    }
+    if ($null -ne $fwAspNet) {
+        $fwState = if ($fwAspNet) { 'is installed' } else { 'is not installed' }
+        Add-Finding Exposure Info 'ASP.NET' "The .NET Framework 'ASP.NET 4.8' feature (NET-Framework-45-ASPNET) $fwState. This is a separate feature from the IIS role service, installed by default on Windows Server; on its own it does not let IIS run ASP.NET pages."
     }
 }
 
@@ -205,6 +220,7 @@ $swPaths = @(
     "$env:SystemRoot\assembly\GAC_*\System.Web\*\System.Web.dll"
 )
 $unpatched = 0; $checked = 0
+$belowFixed = [ordered]@{}   # "version|label" -> list of paths
 foreach ($f in @(Get-ChildItem -Path $swPaths -File)) {
     $vi = $f.VersionInfo
     $maj = $vi.FileMajorPart; $min = $vi.FileMinorPart; $bld = $vi.FileBuildPart; $rev = $vi.FilePrivatePart
@@ -220,9 +236,16 @@ foreach ($f in @(Get-ChildItem -Path $swPaths -File)) {
     if ($null -eq $need) { continue }
     $checked++
     if ($cmp -lt $need) {
-        Add-Finding Exposure High 'Patch' "System.Web.dll $maj.$min.$bld.$rev is below fixed build $label" $f.FullName
+        $key = "$maj.$min.$bld.$rev|$label"
+        if (-not $belowFixed.Contains($key)) { $belowFixed[$key] = New-Object System.Collections.Generic.List[string] }
+        $belowFixed[$key].Add($f.FullName)
         $unpatched++
     }
+}
+foreach ($key in $belowFixed.Keys) {
+    $ver, $lbl = $key -split '\|', 2
+    $paths = $belowFixed[$key]
+    Add-Finding Exposure High 'Patch' "System.Web.dll $ver is below fixed build $lbl ($($paths.Count) cop$(if ($paths.Count -eq 1) { 'y' } else { 'ies' }))" ($paths -join ' | ')
 }
 
 $patchState = if ($noFixOs) { 'NoFix' } elseif ($checked -eq 0) { 'Unknown' } elseif ($unpatched -gt 0) { 'Unpatched' } else { 'Patched' }
@@ -275,7 +298,7 @@ if (-not $w3svc) {
 elseif ($aspState -eq 'NotInstalled') {
     # Inference: public reporting implies the ASP.NET feature is required, but Microsoft has not stated it.
     $exposure = 'LIKELY NOT EXPOSED'
-    $exposureWhy = 'IIS has no ASP.NET feature installed. Public reporting implies ASP.NET is required for the exploit; Microsoft has not confirmed it.'
+    $exposureWhy = 'IIS does not have the ASP.NET role service installed (Web-Asp-Net45 / Web-Asp-Net). Public reporting implies it is required for the exploit; Microsoft has not confirmed it.'
     if ($patchState -in 'Unpatched', 'NoFix') { $exposureWhy += ' .NET Framework is unpatched - install the update before ASP.NET is ever added.' }
 }
 elseif ($patchState -eq 'NoFix') {
@@ -328,12 +351,16 @@ $logPatterns = [ordered]@{
 }
 $weakPatterns = @('Very long padding path (250+ chars)')
 
-$logFiles = @()
-foreach ($d in $logDirs)   { $logFiles += @(Get-ChildItem $d -Recurse -File -Filter *.log | Where-Object LastWriteTime -ge $Since) }
-if (Test-Path $httpErrDir) { $logFiles += @(Get-ChildItem $httpErrDir -File -Filter *.log | Where-Object LastWriteTime -ge $Since) }
+$w3cFiles = @()
+foreach ($d in $logDirs) { $w3cFiles += @(Get-ChildItem $d -Recurse -File -Filter *.log | Where-Object LastWriteTime -ge $Since) }
+$errFiles = @()
+if (Test-Path $httpErrDir) { $errFiles = @(Get-ChildItem $httpErrDir -File -Filter *.log | Where-Object LastWriteTime -ge $Since) }
+$logFiles = @($w3cFiles) + @($errFiles)
 
 Add-Finding Attempt Info 'Logs' ("Scanning {0} log file(s) in: {1}" -f $logFiles.Count, ((@($logDirs) + $httpErrDir) -join '; '))
-if ($w3svc -and $logFiles.Count -eq 0) { Add-Finding Coverage Medium 'Logs' 'No IIS/HTTPERR logs in the window - logging may be off or relocated. Exploit attempts cannot be ruled out.' }
+if ($w3svc -and $w3cFiles.Count -eq 0) {
+    Add-Finding Coverage Medium 'Logs' 'No IIS site (W3C) logs in the window - the site may not have served any requests, or logging is off or relocated. Exploit requests that reached IIS cannot be checked; only HTTPERR (requests rejected by HTTP.sys) was searched.'
+}
 
 # IIS W3C and HTTPERR lines start with a UTC date and time.
 $fixUtc = if ($fixEffective) { $fixEffective.ToUniversalTime() } else { $null }
@@ -475,8 +502,16 @@ foreach ($task in Get-ScheduledTask) {
     try { if ($task.Date) { $reg = [datetime]$task.Date } } catch { }
     $file = Get-Item (Join-Path $taskRoot ($task.TaskPath.TrimStart('\') + $task.TaskName))
     $fileTime = if ($file) { $file.LastWriteTime } else { $null }
-    if (($reg -and $reg -ge $Since) -or ($fileTime -and $fileTime -ge $Since)) {
-        $act = ($task.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join '; '
+    $exes = @($task.Actions | ForEach-Object { "$($_.Execute)" } | Where-Object { $_ })
+    # Windows servicing rewrites built-in task files (\Microsoft\...) during updates, so for those a
+    # changed file alone is noise. They still count when newly registered in the window, or when an
+    # action runs something outside the Windows and Program Files folders.
+    $isBuiltIn = $task.TaskPath -like '\Microsoft\*'
+    $outside = @($exes | Where-Object { $_ -notmatch '^"?(%windir%|%systemroot%|C:\\Windows)\\(?!Temp\\)|^"?C:\\Program Files' }).Count -gt 0
+    $newReg = $reg -and $reg -ge $Since
+    $changed = $fileTime -and $fileTime -ge $Since -and (-not $isBuiltIn -or $outside)
+    if ($newReg -or $changed) {
+        $act = ($task.Actions | ForEach-Object { if ($_.Execute) { "$($_.Execute) $($_.Arguments)".Trim() } else { "COM handler $($_.ClassId)" } }) -join '; '
         Add-Finding Host Medium 'Scheduled task' "Task registered/changed in window: $($task.TaskPath)$($task.TaskName) (registered $reg, file modified $fileTime)" $act
     }
 }

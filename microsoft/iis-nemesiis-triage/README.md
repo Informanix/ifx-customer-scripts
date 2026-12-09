@@ -52,7 +52,7 @@ Before running it, check that the script matches the published version:
 (Get-FileHash .\Check-NemesIIS.ps1 -Algorithm SHA256).Hash
 ```
 
-Expected for this version: `0DBE957779EDD5AF25C79ABDAE7679AB17EE22F1620121295496D1A3C61338AA`
+Expected for this version: `C645C2D0A35AAAED518234B653C203CE4D49C0F127CDECB5E28F51DDB86C0199`
 
 If the hash differs, do not run the file. Download it again from this repository.
 
@@ -62,7 +62,7 @@ If the hash differs, do not run the file. Download it again from this repository
 
 | Area | Checks |
 | --- | --- |
-| IIS and ASP.NET | Whether W3SVC and the ASP.NET feature are installed (no IIS means not exposed; no ASP.NET feature means likely not exposed) |
+| IIS and ASP.NET | Whether W3SVC and the IIS ASP.NET role service (Web Server > Application Development > ASP.NET; `Web-Asp-Net45` / `Web-Asp-Net`) are installed. No IIS means not exposed; no ASP.NET role service means likely not exposed. The separate .NET Framework "ASP.NET 4.8" feature (`NET-Framework-45-ASPNET`), which Windows Server installs by default and which shows under Features in Server Manager, is reported for context but does not by itself let IIS run ASP.NET pages |
 | Patch | Every `System.Web.dll` copy against the fixed builds; Windows Server 2012/2012 R2 (no fix listed); whether the server needs a restart |
 | Fix timing | When the update was installed (Setup event log matched on the KB number, so any OS language works, or `Get-HotFix`) and the first restart after it, which is when the fix took effect |
 
@@ -70,11 +70,11 @@ If the hash differs, do not run the file. Download it again from this repository
 
 | Area | Checks |
 | --- | --- |
-| Exploit attempts (IIS and HTTPERR logs) | Published exploit request patterns: quote + `,1)` path breakout, Unicode line separator, injected VB code, WinSxS `aspnet_webadmin` traversal, `o_xxxxxx.txt` read-backs, very long padding paths. Each hit is compared to when the fix took effect: hits before then are High (may have succeeded), hits after are Medium (attempt only) |
+| Exploit attempts (IIS and HTTPERR logs) | Published exploit request patterns: quote + `,1)` path breakout, Unicode line separator, injected VB code, WinSxS `aspnet_webadmin` traversal, `o_xxxxxx.txt` read-backs, very long padding paths. Each hit is compared to when the fix took effect: hits before then are High (may have succeeded), hits after are Medium (attempt only). If there are no IIS site (W3C) logs in the window, that is listed as a coverage gap even when HTTPERR logs exist |
 | Files | `o_xxxxxx.txt` command output and `gp.exe` (GodPotato) in `C:\Windows\Temp`; new scripts/executables there; new or changed server-side files in web roots; new files in Temporary ASP.NET Files |
 | Process history | `w3wp.exe` starting `cmd`, `whoami`, `certutil`, `vbc` and similar (Security event 4688 and Sysmon event 1, if enabled). High when the command line carries a published indicator or the child is a discovery tool (`whoami`, `hostname`, `ipconfig`, `net`, `certutil` and so on); Medium for shells with no indicator, which some apps start legitimately; Info for compiler runs |
 | Live processes | Current children of `w3wp.exe` (same severity rules as process history); XMRig, GodPotato and NukeRAT names |
-| Persistence | Scheduled tasks created/changed in the window; new local accounts (4720); additions to Administrators / Remote Desktop Users (4732); non-Microsoft IIS global modules. These are Medium review items, because they also happen for legitimate reasons (native only; managed modules and handlers in `web.config` are not checked) |
+| Persistence | Scheduled tasks created/changed in the window (for built-in `\Microsoft\` tasks, which Windows Update rewrites, only new registrations or actions outside the Windows and Program Files folders count); new local accounts (4720); additions to Administrators / Remote Desktop Users (4732); non-Microsoft native IIS global modules (managed modules and handlers in `web.config` are not checked). These are Medium review items, because they also happen for legitimate reasons |
 | Network | DNS cache and hosts file entries for the NukeRAT download host |
 
 ### Fixed builds
@@ -102,7 +102,7 @@ the details behind each answer.
 | VULNERABLE UNTIL RESTART | Fixed files are present but a restart is pending |
 | NOT VULNERABLE | All copies at or above the fixed builds, no restart pending |
 | NOT EXPOSED | IIS is not installed (patch .NET anyway) |
-| LIKELY NOT EXPOSED | IIS is installed without the ASP.NET feature. Public reporting implies ASP.NET is required, but Microsoft has not confirmed it. Patch anyway. |
+| LIKELY NOT EXPOSED | IIS is installed without the ASP.NET role service (`Web-Asp-Net45` / `Web-Asp-Net`). Public reporting implies it is required, but Microsoft has not confirmed it. Patch anyway. |
 | UNKNOWN | Versions could not be read; check manually |
 
 | Answer 2: exploited? | Meaning |
@@ -152,8 +152,14 @@ channel. Do not commit it to this public repository.
 The script parses without errors in PowerShell 7.4. Its log patterns (read in a
 single pass) and the before/after-fix timing were tested against sample IIS log
 lines. A full run with mocked Windows data produced both verdicts, the HTML report,
-a formula-guarded CSV, the new severity rules and error coverage findings. It has
-not yet been run on a live Windows IIS server from this repository.
+a formula-guarded CSV, the new severity rules and error coverage findings.
+
+Live run (2026-12-09), Windows Server 2025 Standard Evaluation (26100.32230),
+Windows PowerShell 5.1, elevated, IIS without the ASP.NET role service, December
+update not installed: completed in 19 seconds with no script errors; all four
+`System.Web.dll` copies (4.8.9316.0) correctly reported below the fixed build;
+verdict LIKELY NOT EXPOSED. Not yet run live with the ASP.NET role service
+installed, after patching, or with exploit artifacts present.
 
 ## References
 
