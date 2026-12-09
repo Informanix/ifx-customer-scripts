@@ -1,7 +1,14 @@
 # IIS NemesIIS triage (CVE-2026-142748)
 
-`Check-NemesIIS.ps1` checks one Windows IIS server for exposure to NemesIIS
-(CVE-2026-142748) and for signs that it was exploited. NemesIIS is a
+`Check-NemesIIS.ps1` checks one Windows IIS server for NemesIIS
+(CVE-2026-142748) and answers two separate questions:
+
+1. **Is this server vulnerable now?**
+2. **Is there evidence it was exploited?**
+
+A patched server can still have been compromised before it was patched, and an
+unpatched server may never have been touched, so the two answers are reported
+separately. NemesIIS is a
 pre-authentication remote code execution flaw in classic ASP.NET on .NET
 Framework, fixed in Microsoft's December 8, 2026 .NET Framework updates.
 ASP.NET Core and .NET 5 or later are not affected.
@@ -30,16 +37,26 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 | Option | Effect |
 | --- | --- |
 | `-Since '2026-12-01'` | Start of the hunt window (default `2026-12-08`, the patch release date) |
-| `-OutputPath C:\IR` | Folder for the CSV report (default: current folder) |
+| `-OutputPath C:\IR` | Folder for the HTML and CSV reports (default: current folder) |
+| `-NoLaunch` | Do not open the HTML report when finished (for RMM or other unattended runs) |
 
 Run it on every IIS server, internet-facing servers first.
 
 ## What it checks
 
+**Part 1 - vulnerable now?**
+
 | Area | Checks |
 | --- | --- |
+| IIS and ASP.NET | Whether W3SVC and the ASP.NET feature are installed (no IIS or no ASP.NET means not exposed) |
 | Patch | Every `System.Web.dll` copy against the fixed builds; Windows Server 2012/2012 R2 (no fix listed); whether the server needs a restart; expected KBs in `Get-HotFix` (information only, since .NET updates are often missing there) |
-| IIS and HTTPERR logs | Published exploit request patterns: quote + `,1)` path breakout, Unicode line separator, injected VB code, WinSxS `aspnet_webadmin` traversal, `o_xxxxxx.txt` read-backs, very long padding paths |
+| Fix timing | When the update was installed (Setup event log, or `Get-HotFix`) and the first restart after it, which is when the fix took effect |
+
+**Part 2 - exploited?**
+
+| Area | Checks |
+| --- | --- |
+| Exploit attempts (IIS and HTTPERR logs) | Published exploit request patterns: quote + `,1)` path breakout, Unicode line separator, injected VB code, WinSxS `aspnet_webadmin` traversal, `o_xxxxxx.txt` read-backs, very long padding paths. Each hit is compared to when the fix took effect: hits before then are High (may have succeeded), hits after are Medium (attempt only) |
 | Files | `o_xxxxxx.txt` command output and `gp.exe` (GodPotato) in `C:\Windows\Temp`; new scripts/executables there; new or changed server-side files in web roots; new files in Temporary ASP.NET Files |
 | Process history | `w3wp.exe` starting `cmd`, `whoami`, `certutil`, `vbc` and similar (Security event 4688 and Sysmon event 1, if enabled) |
 | Live processes | Current children of `w3wp.exe`; XMRig, GodPotato and NukeRAT names |
@@ -61,6 +78,28 @@ installed:
 
 ## How to read the results
 
+The HTML report opens automatically when the script finishes. It leads with the
+two answers, each with a next step, then lists what the run could not check and
+the details behind each answer.
+
+| Answer 1: vulnerable now? | Meaning |
+| --- | --- |
+| VULNERABLE | Unpatched `System.Web.dll`, or Windows Server 2012 / 2012 R2 |
+| VULNERABLE UNTIL RESTART | Fixed files are present but a restart is pending |
+| NOT VULNERABLE | All copies at or above the fixed builds, no restart pending |
+| NOT EXPOSED | IIS or ASP.NET is not installed (patch .NET anyway) |
+| UNKNOWN | Versions could not be read; check manually |
+
+| Answer 2: exploited? | Meaning |
+| --- | --- |
+| POSSIBLE COMPROMISE | High-severity evidence on the host (exploit output files, GodPotato, `w3wp.exe` running shells or discovery commands, new accounts, NukeRAT host, and so on) |
+| TARGETED - NO HOST EVIDENCE FOUND | Exploit requests arrived while the server may have been vulnerable, but nothing was found on the host |
+| NO STRONG INDICATORS - REVIEW ITEMS | Only medium items, such as changed web files or attempts after the fix |
+| NO INDICATORS FOUND | Nothing in the window |
+
+The "What this run could not check" box lists coverage gaps, such as process
+auditing being off, no Sysmon, or missing logs. Each gap weakens answer 2.
+
 | Severity | Meaning |
 | --- | --- |
 | High | Investigate now: an unpatched build, an exploit request pattern, an exploit artifact or suspicious `w3wp.exe` activity. Not proof of compromise on its own. |
@@ -78,19 +117,25 @@ the ASP.NET machine keys.
 
 ## Output and what to send back
 
-The script prints findings to the screen and writes
-`NemesIIS-Triage-<server>-<yyyyMMdd-HHmm>.csv` to the output folder.
+The script prints findings to the screen and writes two files to the output
+folder:
 
-The CSV can contain log lines, command lines, file paths and the first lines of
+| File | Contents |
+| --- | --- |
+| `NemesIIS-Triage-<server>-<yyyyMMdd-HHmm>.html` | Readable report with the two answers; opens automatically. It is self-contained and needs no internet access. On Server Core with no browser, copy it to a workstation. |
+| `NemesIIS-Triage-<server>-<yyyyMMdd-HHmm>.csv` | Every finding with its category (Exposure, Attempt, Host, Coverage, Verdict) and full evidence |
+
+Both files can contain log lines, command lines, file paths and the first lines of
 any `o_xxxxxx.txt` file, which may include secrets an attacker searched for.
-Review it and send it to your Informanix contact through your agreed secure
+Review them and send both to your Informanix contact through your agreed secure
 channel. Do not commit it to this public repository.
 
 ## Validation
 
-The script parses without errors in PowerShell 7.4. Its log patterns were tested
-against sample IIS log lines, and its evidence handling was tested offline. It
-has not yet been run on a live Windows IIS server from this repository.
+The script parses without errors in PowerShell 7.4. Its log patterns and the
+before/after-fix timing were tested against sample IIS log lines, and a full run
+with mocked Windows data produced both verdicts and the HTML report. It has not
+yet been run on a live Windows IIS server from this repository.
 
 ## References
 

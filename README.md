@@ -20,7 +20,7 @@ Scripts are grouped by vendor, one folder per script.
 | Vendor | Script | What it does |
 | --- | --- | --- |
 | Microsoft | [entra-account-review](microsoft/entra-account-review/) | All current Entra user accounts, guest/member types and successful sign-in activity for inactivity reviews |
-| Microsoft | [iis-nemesiis-triage](microsoft/iis-nemesiis-triage/) | Read-only check of an IIS server for NemesIIS (CVE-2026-142748) patch status and signs of exploitation |
+| Microsoft | [iis-nemesiis-triage](microsoft/iis-nemesiis-triage/) | Read-only check of an IIS server for NemesIIS (CVE-2026-142748): vulnerable now, and signs of exploitation, with an HTML report |
 | Rubrik | [m365-sizing](rubrik/m365-sizing/) | Microsoft 365 usage (Exchange, OneDrive, SharePoint) for sizing Rubrik protection |
 | Zscaler | [dlp-storage-firewall](zscaler/dlp-storage-firewall/) | **Changes settings.** Adds the Azure storage firewall rules that Zscaler DLP incident forwarding and Workflow Automation need |
 
