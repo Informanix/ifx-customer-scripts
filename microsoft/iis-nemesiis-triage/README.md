@@ -48,8 +48,8 @@ Run it on every IIS server, internet-facing servers first.
 
 | Area | Checks |
 | --- | --- |
-| IIS and ASP.NET | Whether W3SVC and the ASP.NET feature are installed (no IIS or no ASP.NET means not exposed) |
-| Patch | Every `System.Web.dll` copy against the fixed builds; Windows Server 2012/2012 R2 (no fix listed); whether the server needs a restart; expected KBs in `Get-HotFix` (information only, since .NET updates are often missing there) |
+| IIS and ASP.NET | Whether W3SVC and the ASP.NET feature are installed (no IIS means not exposed; no ASP.NET feature means likely not exposed) |
+| Patch | Every `System.Web.dll` copy against the fixed builds; Windows Server 2012/2012 R2 (no fix listed); whether the server needs a restart |
 | Fix timing | When the update was installed (Setup event log, or `Get-HotFix`) and the first restart after it, which is when the fix took effect |
 
 **Part 2 - exploited?**
@@ -60,7 +60,7 @@ Run it on every IIS server, internet-facing servers first.
 | Files | `o_xxxxxx.txt` command output and `gp.exe` (GodPotato) in `C:\Windows\Temp`; new scripts/executables there; new or changed server-side files in web roots; new files in Temporary ASP.NET Files |
 | Process history | `w3wp.exe` starting `cmd`, `whoami`, `certutil`, `vbc` and similar (Security event 4688 and Sysmon event 1, if enabled) |
 | Live processes | Current children of `w3wp.exe`; XMRig, GodPotato and NukeRAT names |
-| Persistence | Scheduled tasks created/changed in the window; new local accounts (4720); additions to Administrators / Remote Desktop Users (4732); non-Microsoft IIS global modules |
+| Persistence | Scheduled tasks created/changed in the window; new local accounts (4720); additions to Administrators / Remote Desktop Users (4732); non-Microsoft IIS global modules (native only; managed modules and handlers in `web.config` are not checked) |
 | Network | DNS cache and hosts file entries for the NukeRAT download host |
 
 ### Fixed builds
@@ -87,7 +87,8 @@ the details behind each answer.
 | VULNERABLE | Unpatched `System.Web.dll`, or Windows Server 2012 / 2012 R2 |
 | VULNERABLE UNTIL RESTART | Fixed files are present but a restart is pending |
 | NOT VULNERABLE | All copies at or above the fixed builds, no restart pending |
-| NOT EXPOSED | IIS or ASP.NET is not installed (patch .NET anyway) |
+| NOT EXPOSED | IIS is not installed (patch .NET anyway) |
+| LIKELY NOT EXPOSED | IIS is installed without the ASP.NET feature. Public reporting implies ASP.NET is required, but Microsoft has not confirmed it. Patch anyway. |
 | UNKNOWN | Versions could not be read; check manually |
 
 | Answer 2: exploited? | Meaning |
@@ -123,7 +124,7 @@ folder:
 | File | Contents |
 | --- | --- |
 | `NemesIIS-Triage-<server>-<yyyyMMdd-HHmm>.html` | Readable report with the two answers; opens automatically. It is self-contained and needs no internet access. On Server Core with no browser, copy it to a workstation. |
-| `NemesIIS-Triage-<server>-<yyyyMMdd-HHmm>.csv` | Every finding with its category (Exposure, Attempt, Host, Coverage, Verdict) and full evidence |
+| `NemesIIS-Triage-<server>-<yyyyMMdd-HHmm>.csv` | Every finding with its category (Exposure, Attempt, Host, Coverage, Verdict) and full evidence. Detail and Evidence values that start with `=`, `+`, `-` or `@` are prefixed with a single quote so Excel does not run them as formulas. |
 
 Both files can contain log lines, command lines, file paths and the first lines of
 any `o_xxxxxx.txt` file, which may include secrets an attacker searched for.

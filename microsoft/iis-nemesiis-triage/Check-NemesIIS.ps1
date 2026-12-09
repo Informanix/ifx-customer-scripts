@@ -139,6 +139,8 @@ $kbMap = @{
     20348 = @('KB5137287', 'KB5137284')   # Server 2022
     26100 = @('KB5137282')                # Server 2025 / Win11 24H2
     26200 = @('KB5137282')                # Win11 25H2
+    26300 = @('KB5137299')                # Win11 26H2
+    28000 = @('KB5137297', 'KB5138063')   # Win11 26H1
 }
 $fixed20 = @{ 14393 = 8990; 17763 = 9077 }   # 2.0 (.NET 3.5) System.Web threshold depends on the OS
 $fixed20Default = 9192
@@ -219,8 +221,9 @@ if (-not $w3svc) {
     if ($patchState -in 'Unpatched', 'NoFix') { $exposureWhy += ' .NET Framework is unpatched - install the update anyway.' }
 }
 elseif ($aspState -eq 'NotInstalled') {
-    $exposure = 'NOT EXPOSED'
-    $exposureWhy = 'IIS has no ASP.NET feature installed.'
+    # Inference: public reporting implies the ASP.NET feature is required, but Microsoft has not stated it.
+    $exposure = 'LIKELY NOT EXPOSED'
+    $exposureWhy = 'IIS has no ASP.NET feature installed. Public reporting implies ASP.NET is required for the exploit; Microsoft has not confirmed it.'
     if ($patchState -in 'Unpatched', 'NoFix') { $exposureWhy += ' .NET Framework is unpatched - install the update before ASP.NET is ever added.' }
 }
 elseif ($patchState -eq 'NoFix') {
@@ -371,6 +374,7 @@ function Test-W3wpChild {
 
 if ($isAdmin) {
     # Security 4688 (needs "Audit Process Creation"; command line needs the include-command-line policy)
+    if ($noFixOs) { Add-Finding Coverage Info 'Process history' '4688 events on Windows Server 2012 / 2012 R2 do not record the parent process name, so past w3wp.exe child processes cannot be checked from the Security log.' }
     $any4688 = Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4688; StartTime = $Since } -MaxEvents 1
     if (-not $any4688) { Add-Finding Coverage Info 'Process history' 'No 4688 events in window: process creation auditing is off, so past w3wp.exe child processes cannot be checked from the Security log.' }
     $xp4688 = "*[System[EventID=4688 and TimeCreated[@SystemTime>='$sinceUtc']]] and *[EventData[Data[@Name='ParentProcessName']='$w3wp64' or Data[@Name='ParentProcessName']='$w3wp32']]"
@@ -434,6 +438,7 @@ if ($w3svc) {
             }
         }
     } catch { Add-Finding Coverage Info 'IIS module' 'Could not enumerate IIS global modules (WebAdministration not available).' }
+    Add-Finding Coverage Info 'IIS module' 'Managed modules and handlers registered in web.config files are not checked - only native global modules are.'
 }
 
 # --- Network indicators ---
@@ -477,6 +482,7 @@ $exposureNext = switch ($exposure) {
     'VULNERABLE UNTIL RESTART' { 'Restart the server to activate the fix, then run this script again.' }
     'NOT VULNERABLE'           { 'No patch action needed.' }
     'NOT EXPOSED'              { 'Keep .NET Framework updated.' }
+    'LIKELY NOT EXPOSED'       { 'Install the Dec 8, 2026 .NET Framework update anyway and restart.' }
     default                    { 'Check the .NET Framework build manually against the MSRC guide.' }
 }
 $exploitNext = switch -Wildcard ($exploit) {
@@ -496,7 +502,13 @@ $stamp    = Get-Date -Format 'yyyyMMdd-HHmm'
 $baseName = "NemesIIS-Triage-$env:COMPUTERNAME-$stamp"
 $csvPath  = Join-Path $OutputPath "$baseName.csv"
 $htmlPath = Join-Path $OutputPath "$baseName.html"
-$Findings | Export-Csv $csvPath -NoTypeInformation -Encoding UTF8
+# Excel runs a cell that starts with = + - or @ as a formula. Detail and Evidence can hold
+# attacker-controlled text (log lines, command lines, o_*.txt contents), so prefix those with a quote.
+$formulaStart = '^(\s*[=+\-@])'
+$Findings | Select-Object Category, Severity, Check,
+    @{ Name = 'Detail';   Expression = { $_.Detail   -replace $formulaStart, '''$1' } },
+    @{ Name = 'Evidence'; Expression = { $_.Evidence -replace $formulaStart, '''$1' } } |
+    Export-Csv $csvPath -NoTypeInformation -Encoding UTF8
 
 function ConvertTo-Html-Safe { param([string]$Text) [System.Net.WebUtility]::HtmlEncode($Text) }
 
