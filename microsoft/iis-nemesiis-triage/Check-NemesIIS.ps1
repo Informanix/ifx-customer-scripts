@@ -34,6 +34,7 @@
 
 .PARAMETER NoLaunch
     Do not open the HTML report when finished (for RMM or other unattended runs).
+    When it does open, it opens through Explorer so the browser does not run as Administrator.
 
 .EXAMPLE
     .\Check-NemesIIS.ps1
@@ -76,6 +77,27 @@ function Get-EventDataMap {
     $map = @{}
     ([xml]$EventRecord.ToXml()).Event.EventData.Data | ForEach-Object { $map[$_.Name] = $_.'#text' }
     $map
+}
+
+# Every cmdlet runs with SilentlyContinue so one failed check does not stop the rest.
+# To keep a failed check from looking like a clean result, unexpected errors are collected
+# per section and reported as coverage gaps. Expected "nothing there" errors are ignored.
+$ExpectedErrors = 'NoMatchingEventsFound|NoMatchingLogsFound|PathNotFound|ItemNotFound|NoServiceFoundForGivenName|CommandNotFoundException|Modules_ModuleNotFound'
+$script:ErrorMark = if ($Error.Count) { $Error[0] } else { $null }
+
+function Register-SectionErrors {
+    param([string]$Section)
+    $new = @()
+    foreach ($er in $Error) {
+        if ($null -ne $script:ErrorMark -and [object]::ReferenceEquals($er, $script:ErrorMark)) { break }
+        $new += $er
+    }
+    $script:ErrorMark = if ($Error.Count) { $Error[0] } else { $null }
+    $bad = @($new | Where-Object { "$($_.FullyQualifiedErrorId)" -notmatch $ExpectedErrors })
+    if ($bad.Count) {
+        $msgs = ($bad | ForEach-Object { "$($_.Exception.Message)".Trim() } | Select-Object -Unique -First 3) -join ' || '
+        Add-Finding Coverage Info $Section "$($bad.Count) unexpected error(s) while checking this part - its results may be incomplete." $msgs
+    }
 }
 
 function Write-Section {
@@ -189,7 +211,8 @@ if ($rebootPending) { Add-Finding Exposure Medium 'Restart' 'Windows reports a r
 $installTime = $null
 if ($kbMap.ContainsKey($build)) {
     $kbs = $kbMap[$build]
-    $setupEv = @(Get-WinEvent -FilterHashtable @{ LogName = 'Setup'; Id = 2 } | Where-Object { $_.Message -match ($kbs -join '|') -and $_.Message -match 'Installed' })
+    # Setup event 2 = package state change. Match on the KB number only, so it works on any OS language.
+    $setupEv = @(Get-WinEvent -FilterHashtable @{ LogName = 'Setup'; Id = 2 } | Where-Object { $_.Message -match ($kbs -join '|') })
     if ($setupEv.Count) {
         $installTime = ($setupEv | Sort-Object TimeCreated | Select-Object -Last 1).TimeCreated
     } else {
@@ -243,6 +266,8 @@ else {
     $exposure = 'UNKNOWN'; $exposureWhy = 'System.Web.dll versions could not be read.'
 }
 
+Register-SectionErrors 'Errors: exposure checks'
+
 # ===========================================================================
 # PART 2 - EXPLOITATION: was it attacked, and is there evidence on the host?
 # ===========================================================================
@@ -286,8 +311,11 @@ $fixUtc = if ($fixEffective) { $fixEffective.ToUniversalTime() } else { $null }
 $inv = [Globalization.CultureInfo]::InvariantCulture
 $utcStyle = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
 
+# Read each log file once with all patterns, then sort the matching lines by pattern in memory.
+$allHits = @($logFiles | Select-String -Pattern @($logPatterns.Values) -Encoding UTF8)
 foreach ($name in $logPatterns.Keys) {
-    $hits = @($logFiles | Select-String -Pattern $logPatterns[$name] -Encoding UTF8)
+    $pat = $logPatterns[$name]
+    $hits = @($allHits | Where-Object { $_.Line -match $pat })
     if (-not $hits.Count) { continue }
 
     $times = foreach ($h in $hits) {
@@ -314,6 +342,7 @@ foreach ($name in $logPatterns.Keys) {
     }
 }
 
+Register-SectionErrors 'Errors: log search'
 Write-Section 'PART 2b - Evidence on the host'
 
 # --- Files ---
@@ -347,11 +376,16 @@ foreach ($d in Get-ChildItem "$env:SystemRoot\Microsoft.NET\Framework*\v*\Tempor
     if ($n -gt 0) { Add-Finding Host Info 'Temp ASP.NET' "$n new compiled file(s) under $($d.FullName) - normal after patching or restarts; compare against deployment times." }
 }
 
+Register-SectionErrors 'Errors: file checks'
+
 # --- Process creation history (w3wp.exe as parent) ---
 $suspectChildren = 'cmd.exe', 'powershell.exe', 'pwsh.exe', 'vbc.exe', 'csc.exe', 'whoami.exe', 'hostname.exe',
                    'ipconfig.exe', 'tasklist.exe', 'netstat.exe', 'net.exe', 'net1.exe', 'route.exe', 'certutil.exe',
                    'findstr.exe', 'systeminfo.exe', 'rundll32.exe', 'mshta.exe', 'bitsadmin.exe', 'curl.exe'
 $compilers = 'vbc.exe', 'csc.exe'
+# Discovery tools seen directly under w3wp.exe in NemesIIS exploitation. Legitimate web apps rarely start these.
+$discovery = 'whoami.exe', 'hostname.exe', 'ipconfig.exe', 'tasklist.exe', 'netstat.exe', 'net.exe', 'net1.exe',
+             'route.exe', 'systeminfo.exe', 'certutil.exe', 'findstr.exe', 'bitsadmin.exe'
 $iocCmd = 'NEMESIIS|o_[a-z0-9]{6}\.txt|set /a \d{8}-1|aliyuncs|GodPotato|gp\.exe|xmrig|machineKey|connectionString|AWS_SECRET_ACCESS_KEY|DecryptionKey'
 
 $sinceUtc = $Since.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
@@ -365,8 +399,9 @@ function Test-W3wpChild {
     $child = Split-Path $data[$ImageField] -Leaf
     $cmd   = $data['CommandLine']
     if ($child -in $suspectChildren -or $cmd -match $iocCmd) {
-        # Compiler runs are normal ASP.NET behaviour unless the command line carries an indicator.
-        $sev = if ($cmd -match $iocCmd -or $child -notin $compilers) { 'High' } else { 'Info' }
+        # High only for exploit-specific signs: an indicator in the command line or a discovery tool.
+        # Shells without an indicator can be legitimate apps (Medium); compiler runs are normal ASP.NET (Info).
+        $sev = if ($cmd -match $iocCmd -or $child -in $discovery) { 'High' } elseif ($child -in $compilers) { 'Info' } else { 'Medium' }
         $who = if ($data['User']) { " (user $($data['User']))" } else { '' }
         Add-Finding Host $sev "Process history ($Source)" "$($EventRecord.TimeCreated) w3wp.exe -> $child$who" $cmd
     }
@@ -389,16 +424,20 @@ if ($isAdmin) {
     }
 }
 
+Register-SectionErrors 'Errors: process history'
+
 # --- Live processes ---
 $procs = Get-CimInstance Win32_Process
 $w3wpIds = @($procs | Where-Object Name -eq 'w3wp.exe' | ForEach-Object ProcessId)
 foreach ($p in $procs | Where-Object { $_.ParentProcessId -in $w3wpIds -and $_.Name -ne 'conhost.exe' }) {
-    $sev = if ($p.Name -in $suspectChildren -and $p.Name -notin $compilers) { 'High' } else { 'Medium' }
+    $sev = if ($p.CommandLine -match $iocCmd -or $p.Name -in $discovery) { 'High' } elseif ($p.Name -in $compilers) { 'Info' } else { 'Medium' }
     Add-Finding Host $sev 'Live process' "w3wp.exe child running now: $($p.Name) (PID $($p.ProcessId))" $p.CommandLine
 }
 foreach ($p in $procs | Where-Object { $_.Name -match 'xmrig|godpotato|^gp\.exe$|nukerat' -or $_.CommandLine -match 'stratum\+tcp|aliyuncs' }) {
     Add-Finding Host High 'Live process' "Suspicious process: $($p.Name) (PID $($p.ProcessId))" $p.CommandLine
 }
+
+Register-SectionErrors 'Errors: live processes'
 
 # --- Persistence ---
 $taskRoot = "$env:SystemRoot\System32\Tasks"
@@ -416,12 +455,12 @@ foreach ($task in Get-ScheduledTask) {
 if ($isAdmin) {
     foreach ($e in Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4720; StartTime = $Since }) {
         $data = Get-EventDataMap $e
-        Add-Finding Host High 'New account' "$($e.TimeCreated) account created: $($data['TargetDomainName'])\$($data['TargetUserName']) by $($data['SubjectUserName'])"
+        Add-Finding Host Medium 'New account' "$($e.TimeCreated) account created: $($data['TargetDomainName'])\$($data['TargetUserName']) by $($data['SubjectUserName'])"
     }
     foreach ($e in Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4732; StartTime = $Since }) {
         $data = Get-EventDataMap $e
         if ($data['TargetUserName'] -match 'Administrators|Remote Desktop') {
-            Add-Finding Host High 'Group change' "$($e.TimeCreated) member added to $($data['TargetUserName']) by $($data['SubjectUserName'])" $data['MemberSid']
+            Add-Finding Host Medium 'Group change' "$($e.TimeCreated) member added to $($data['TargetUserName']) by $($data['SubjectUserName'])" $data['MemberSid']
         }
     }
 }
@@ -433,13 +472,15 @@ if ($w3svc) {
             $sig = Get-AuthenticodeSignature $img
             if ($sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
                 $f = Get-Item $img
-                $sev = if ($f.LastWriteTime -ge $Since -or $sig.Status -ne 'Valid') { 'High' } else { 'Info' }
+                $sev = if ($f.LastWriteTime -ge $Since -or $sig.Status -ne 'Valid') { 'Medium' } else { 'Info' }
                 Add-Finding Host $sev 'IIS module' "Non-Microsoft global module: $($m.Name) -> $img (signer: $($sig.SignerCertificate.Subject); status $($sig.Status); modified $($f.LastWriteTime))"
             }
         }
     } catch { Add-Finding Coverage Info 'IIS module' 'Could not enumerate IIS global modules (WebAdministration not available).' }
     Add-Finding Coverage Info 'IIS module' 'Managed modules and handlers registered in web.config files are not checked - only native global modules are.'
 }
+
+Register-SectionErrors 'Errors: persistence checks'
 
 # --- Network indicators ---
 $iocDomain = 'kaquanhao.oss-cn-hongkong.aliyuncs.com'
@@ -451,6 +492,8 @@ if (Select-String -Path "$env:SystemRoot\System32\drivers\etc\hosts" -Pattern 'a
     Add-Finding Host Medium 'Hosts file' 'hosts file references aliyuncs.com'
 }
 
+Register-SectionErrors 'Errors: network checks'
+
 # ===========================================================================
 # Verdicts
 # ===========================================================================
@@ -461,11 +504,12 @@ $gaps     = @($Findings | Where-Object Category -eq 'Coverage')
 
 if ($hostHigh -gt 0) {
     $exploit = 'POSSIBLE COMPROMISE'
-    $exploitWhy = "$hostHigh high-severity indicator(s) on the host."
+    $exploitWhy = "$hostHigh exploit-specific indicator(s) on the host."
 }
 elseif ($attHigh -gt 0) {
     $exploit = 'TARGETED - NO HOST EVIDENCE FOUND'
-    $exploitWhy = "Exploit requests reached this server while it may have been vulnerable ($attHigh pattern(s)), but no host evidence was found."
+    $exploitWhy = "Exploit requests reached this server while it may have been vulnerable ($attHigh pattern(s)), but no exploit-specific evidence was found on the host."
+    if ($hostMed -gt 0) { $exploitWhy += " $hostMed host item(s) to review." }
 }
 elseif ($attMed + $hostMed -gt 0) {
     $exploit = 'NO STRONG INDICATORS - REVIEW ITEMS'
@@ -487,7 +531,7 @@ $exposureNext = switch ($exposure) {
 }
 $exploitNext = switch -Wildcard ($exploit) {
     'POSSIBLE COMPROMISE' { 'Isolate the server, preserve IIS logs, o_*.txt files and memory, and start incident response. Patching alone does not remove an attacker. If confirmed, rotate app pool and service credentials and regenerate ASP.NET machine keys.' }
-    'TARGETED*'           { 'Patching now stops new attempts but does not prove earlier ones failed. Close the coverage gaps listed below where possible and have the hits reviewed.' }
+    'TARGETED*'           { 'Patching now stops new attempts but does not prove earlier ones failed. Review the host items, close the coverage gaps where possible and have the hits reviewed.' }
     'NO STRONG*'          { 'Review the medium items; escalate any you cannot explain.' }
     default               { 'No action beyond patching. Absence of indicators is not proof the server is clean.' }
 }
@@ -504,7 +548,7 @@ $csvPath  = Join-Path $OutputPath "$baseName.csv"
 $htmlPath = Join-Path $OutputPath "$baseName.html"
 # Excel runs a cell that starts with = + - or @ as a formula. Detail and Evidence can hold
 # attacker-controlled text (log lines, command lines, o_*.txt contents), so prefix those with a quote.
-$formulaStart = '^(\s*[=+\-@])'
+$formulaStart = '^(\s*[=+\-@]|[\t\r])'
 $Findings | Select-Object Category, Severity, Check,
     @{ Name = 'Detail';   Expression = { $_.Detail   -replace $formulaStart, '''$1' } },
     @{ Name = 'Evidence'; Expression = { $_.Evidence -replace $formulaStart, '''$1' } } |
@@ -613,6 +657,8 @@ Write-Host "CSV data:    $csvPath"
 Write-Host 'The reports can contain file contents, command lines and paths from this server. Share them only through a secure channel.' -ForegroundColor Gray
 
 if (-not $NoLaunch -and [Environment]::UserInteractive) {
-    try { Invoke-Item -LiteralPath $htmlPath -ErrorAction Stop }
+    # Open through Explorer: from an elevated session, Explorer hands the file to the user's normal
+    # (non-elevated) shell, so the browser does not run as Administrator.
+    try { Start-Process -FilePath "$env:SystemRoot\explorer.exe" -ArgumentList ('"{0}"' -f $htmlPath) -ErrorAction Stop }
     catch { Write-Host "Could not open the report automatically (no browser on this server?). Copy $htmlPath to a workstation to view it." -ForegroundColor Yellow }
 }
