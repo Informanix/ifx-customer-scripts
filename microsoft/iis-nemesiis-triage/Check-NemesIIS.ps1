@@ -1,8 +1,10 @@
 <#
 .SYNOPSIS
-    Read-only triage for NemesIIS (CVE-2026-142748) on an IIS / ASP.NET server. Answers two separate questions:
-      1. Is this server vulnerable right now?
-      2. Is there evidence it was exploited?
+    Read-only triage for NemesIIS (CVE-2026-142748) and the IIS path-equivalence flaw CVE-2026-105519 on an
+    IIS / ASP.NET server. Answers three separate questions:
+      1. Is this server vulnerable to NemesIIS right now? (.NET Framework update, Dec 8, 2026)
+      2. Is this server vulnerable to CVE-2026-105519 right now? (out-of-band Windows update, Dec 10, 2026)
+      3. Is there evidence it was exploited?
 
 .DESCRIPTION
     Checks, without changing anything on the server.
@@ -13,6 +15,8 @@
       - Windows Server 2012 / 2012 R2 (no fix listed)
       - Restart pending (a staged fix is not active until restart)
       - When the fix was installed and when it took effect (first restart afterwards)
+      - CVE-2026-105519: OS build vs. the fixed build of the Dec 10, 2026 out-of-band Windows update,
+        and whether any IIS application uses ASP.NET Forms authentication (which exploitation requires)
 
     PART 2 - EXPLOITATION (was it attacked, and did anything happen on the host?)
       Exploit attempts (IIS + HTTPERR logs): published request patterns. Each hit is compared to the
@@ -107,7 +111,7 @@ function Write-Section {
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
-Write-Host "`nNemesIIS triage on $env:COMPUTERNAME  (hunt window: since $($Since.ToString('yyyy-MM-dd')))" -ForegroundColor Cyan
+Write-Host "`nNemesIIS / CVE-2026-105519 triage on $env:COMPUTERNAME  (hunt window: since $($Since.ToString('yyyy-MM-dd')))" -ForegroundColor Cyan
 if (-not $isAdmin) {
     Write-Warning 'Not running as Administrator: Security log, Sysmon and some folders will be skipped.'
     Add-Finding Coverage Info 'Coverage' 'Not run as Administrator: Security log, Sysmon, feature state and some folders were not checked.'
@@ -318,6 +322,114 @@ else {
     $exposure = 'UNKNOWN'; $exposureWhy = 'System.Web.dll versions could not be read.'
 }
 
+# --- CVE-2026-105519: IIS path-equivalence flaw, fixed by the Dec 10, 2026 out-of-band Windows updates ---
+# Separate from NemesIIS: it needs the Windows update, not the .NET one. Per CISA's KEV entry, exploitation
+# requires an application that uses ASP.NET Forms authentication with configuration-based access restrictions.
+# The updates are cumulative, so an OS build (build.UBR) at or above the fixed build has the fix.
+# Fixed builds from Microsoft's KB pages unless marked. CONFIRM against the MSRC entry for CVE-2026-105519.
+$iisFixTable = @{
+    14393 = @{ Ubr = 9784;  Kb = 'KB5143581' }   # Server 2016 / Win10 1607
+    17763 = @{ Ubr = 9625;  Kb = 'KB5143582' }   # Server 2019 / Win10 1809 (CVE record)
+    19044 = @{ Ubr = 7943;  Kb = 'KB5143583' }   # Win10 21H2
+    19045 = @{ Ubr = 7943;  Kb = 'KB5143583' }   # Win10 22H2
+    20348 = @{ Ubr = 6019;  Kb = 'KB5143584' }   # Server 2022
+    26200 = @{ Ubr = 10251; Kb = 'KB5143579' }   # Win11 25H2 (third-party reports)
+    26300 = @{ Ubr = 10251; Kb = 'KB5143579' }   # Win11 26H2 (third-party reports)
+    28000 = @{ Ubr = 3782;  Kb = 'KB5143578' }   # Win11 26H1 (third-party reports)
+}
+# Build 26100 is shared by Server 2025 and Windows 11 24H2, which use different revision numbers.
+$isServer = "$($os.ProductType)" -ne '1'
+if ($build -eq 26100) {
+    $iisFixTable[26100] = if ($isServer) { @{ Ubr = 34034; Kb = 'KB5143580' } } else { @{ Ubr = 10251; Kb = 'KB5143579' } }  # 24H2: CVE record
+}
+$iisHotpatch = @{ Ubr = 33922; Kb = 'KB5143588' }   # Server 2025 hotpatch (third-party reports)
+
+$iisFixState = 'Unknown'; $iisKb = $null; $iisNeed = $null
+if ($noFixOs) { $iisFixState = 'NoFix' }
+elseif ($iisFixTable.ContainsKey($build) -and $null -ne $ubr) {
+    $fx = $iisFixTable[$build]; $iisKb = $fx.Kb; $iisNeed = "$build.$($fx.Ubr)"
+    $ubrN = [int]$ubr
+    if ($ubrN -ge $fx.Ubr) { $iisFixState = 'Patched' }
+    elseif ($build -eq 26100 -and $isServer) {
+        # Hotpatch-enrolled Server 2025 reports a lower revision (26100.33922) than the regular update
+        # (26100.34034), and the regular December 8 update (26100.34029) sits between them. So confirm the
+        # hotpatch by KB; only the exact hotpatch build without the KB in Get-HotFix is left to verify.
+        $iisKb = "$($fx.Kb), or hotpatch $($iisHotpatch.Kb)"
+        $iisNeed = "$iisNeed (hotpatch: $build.$($iisHotpatch.Ubr) with $($iisHotpatch.Kb))"
+        if (@(Get-HotFix | Where-Object HotFixID -eq $iisHotpatch.Kb).Count) { $iisFixState = 'Patched' }
+        elseif ($ubrN -eq $iisHotpatch.Ubr) { $iisFixState = 'Verify' }
+        else { $iisFixState = 'Unpatched' }
+    }
+    else { $iisFixState = 'Unpatched' }
+}
+switch ($iisFixState) {
+    'Patched'   { Add-Finding Exposure OK 'IIS update' "OS build $build.$ubr includes the CVE-2026-105519 fix ($iisKb; fixed build $iisNeed)." }
+    'Unpatched' { Add-Finding Exposure High 'IIS update' "OS build $build.$ubr is below $iisNeed - the Dec 10, 2026 out-of-band Windows update ($iisKb) for CVE-2026-105519 is not active." }
+    'Verify'    { Add-Finding Exposure Medium 'IIS update' "OS build $build.$ubr is the Server 2025 hotpatch build, but $($iisHotpatch.Kb) was not found in the installed updates. Check Windows Update history for $($iisHotpatch.Kb), or install KB5143580." }
+    'NoFix'     { Add-Finding Exposure High 'IIS update' 'Windows Server 2012 / 2012 R2: Microsoft lists no out-of-band update for CVE-2026-105519 for this OS.' }
+    default     { Add-Finding Coverage Info 'IIS update' "OS build $build.$ubr is not in this script's CVE-2026-105519 table - check the installed Windows update against the MSRC entry." }
+}
+
+# Web roots of every IIS site and application (also used by the file checks in Part 2).
+$webRoots = @()
+if ($w3svc) {
+    Import-Module WebAdministration -ErrorAction SilentlyContinue
+    $webRoots = @("$env:SystemDrive\inetpub\wwwroot")
+    try { $webRoots += Get-Website | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_.physicalPath) } } catch { }
+    try { $webRoots += Get-WebApplication | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_.PhysicalPath) } } catch { }
+    $webRoots = @($webRoots | Where-Object { $_ -and (Test-Path $_) } | Sort-Object -Unique)
+}
+
+# ASP.NET Forms authentication: the .NET root config files plus every web.config under the site and
+# application folders. Comments are removed first; the element may span several lines.
+$formsState = 'Unknown'; $formsFiles = @()
+if ($w3svc -and $webRoots.Count) {
+    $cfgFiles = @(Get-ChildItem -Path "$env:SystemRoot\Microsoft.NET\Framework*\v*\Config\*" -Include web.config, machine.config -File)
+    foreach ($root in $webRoots) { $cfgFiles += @(Get-ChildItem $root -Recurse -File -Filter web.config) }
+    foreach ($c in $cfgFiles) {
+        $txt = Get-Content -LiteralPath $c.FullName -Raw
+        if ($txt -and (($txt -replace '(?s)<!--.*?-->', '') -match '(?is)<authentication\b[^>]*\bmode\s*=\s*["'']Forms["'']')) { $formsFiles += $c.FullName }
+    }
+    $formsState = if ($formsFiles.Count) { 'Found' } else { 'NotFound' }
+}
+switch ($formsState) {
+    'Found'    { Add-Finding Exposure Info 'Forms auth' "ASP.NET Forms authentication is configured in $($formsFiles.Count) file(s), so CVE-2026-105519 can apply." ($formsFiles -join ' | ') }
+    'NotFound' { Add-Finding Exposure Info 'Forms auth' "No ASP.NET Forms authentication found in the .NET root config or in web.config files under the IIS site and application folders ($($webRoots.Count) folder(s)). Per CISA, CVE-2026-105519 requires it." }
+    default    { if ($w3svc) { Add-Finding Coverage Info 'Forms auth' 'Could not find the IIS site folders to check for ASP.NET Forms authentication - assuming CVE-2026-105519 can apply.' } }
+}
+
+# --- CVE-2026-105519 verdict ---
+$iisRestart = if ($rebootPending) { ' A restart is pending: the update may be installed but is not active until restart.' } else { '' }
+if (-not $w3svc) {
+    $iisExposure = 'NOT EXPOSED'; $iisWhy = 'IIS is not installed.'
+}
+elseif ($iisFixState -eq 'Patched') {
+    $iisExposure = 'NOT VULNERABLE'; $iisWhy = "OS build $build.$ubr includes the fix."
+}
+elseif ($aspState -eq 'NotInstalled') {
+    $iisExposure = 'LIKELY NOT EXPOSED'
+    $iisWhy = 'IIS does not have the ASP.NET role service installed, and per CISA exploitation requires an application that uses ASP.NET Forms authentication.'
+    if ($iisFixState -in 'Unpatched', 'Verify', 'NoFix') { $iisWhy += " The Windows update is not confirmed.$iisRestart" }
+}
+elseif ($iisFixState -eq 'Unpatched' -and $formsState -eq 'NotFound') {
+    $iisExposure = 'UNPATCHED - LIKELY NOT EXPLOITABLE'
+    $iisWhy = "OS build $build.$ubr is below $iisNeed, but no ASP.NET Forms authentication was found, which per CISA exploitation requires.$iisRestart"
+}
+elseif ($iisFixState -eq 'Unpatched') {
+    $iisExposure = 'VULNERABLE'
+    $formsNote = if ($formsState -eq 'Found') { ' ASP.NET Forms authentication is in use.' } else { ' Forms authentication could not be checked.' }
+    $iisWhy = "OS build $build.$ubr is below $iisNeed.$formsNote$iisRestart$w3svcNote"
+}
+elseif ($iisFixState -eq 'Verify') {
+    $iisExposure = 'VERIFY'; $iisWhy = "OS build $build.$ubr may be a hotpatched Server 2025, but the hotpatch $($iisHotpatch.Kb) was not found."
+}
+elseif ($iisFixState -eq 'NoFix') {
+    $iisExposure = 'NO UPDATE LISTED'; $iisWhy = 'Microsoft lists no out-of-band update for CVE-2026-105519 for Windows Server 2012 / 2012 R2.'
+}
+else {
+    $iisExposure = 'UNKNOWN'; $iisWhy = "OS build $build.$ubr is not in this script's table."
+}
+
 Register-SectionErrors 'Errors: exposure checks'
 
 # ===========================================================================
@@ -413,11 +525,7 @@ foreach ($f in Get-ChildItem $tempDir -File -Recurse -Include *.bat, *.cmd, *.ps
     Add-Finding Host Medium 'Temp file' "New script/executable in Windows Temp: $($f.FullName) ($($f.LastWriteTime))"
 }
 
-# Web roots: new or changed server-side files since the window opened.
-$webRoots = @("$env:SystemDrive\inetpub\wwwroot")
-try { $webRoots += Get-Website | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_.physicalPath) } } catch { }
-try { $webRoots += Get-WebApplication | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_.PhysicalPath) } } catch { }
-$webRoots = @($webRoots | Where-Object { $_ -and (Test-Path $_) } | Sort-Object -Unique)
+# Web roots (collected in Part 1): new or changed server-side files since the window opened.
 
 $scriptExt = '*.aspx', '*.ashx', '*.asmx', '*.asp', '*.cshtml', '*.vbhtml', '*.config', '*.svc', '*.php', '*.jsp'
 foreach ($root in $webRoots) {
@@ -593,14 +701,25 @@ $exposureNext = switch ($exposure) {
     'LIKELY NOT EXPOSED'       { 'Install the Dec 8, 2026 .NET Framework update anyway and restart.' }
     default                    { 'Check the .NET Framework build manually against the MSRC guide.' }
 }
+$iisNext = switch -Wildcard ($iisExposure) {
+    'VULNERABLE'       { "Install the Dec 10, 2026 out-of-band Windows update ($iisKb) and restart now (a hotpatch needs no restart). Until then, remove internet access to the server, or, if it is behind Azure Front Door, add Microsoft's WAF rule for CVE-2026-105519." }
+    'UNPATCHED*'       { "Install the Dec 10, 2026 out-of-band Windows update ($iisKb) anyway and restart: any Forms-authentication application added later would be exposed." }
+    'LIKELY NOT*'      { "Install the Dec 10, 2026 out-of-band Windows update$(if ($iisKb) { " ($iisKb)" }) anyway and restart." }
+    'NOT VULNERABLE'   { 'No patch action needed.' }
+    'NOT EXPOSED'      { 'Keep Windows updated.' }
+    'VERIFY'           { "Check Windows Update history for $($iisHotpatch.Kb), or install KB5143580 and restart." }
+    'NO UPDATE LISTED' { 'Migrate the server, or remove its internet access.' }
+    default            { 'Check the installed Windows update against the MSRC entry for CVE-2026-105519.' }
+}
 $exploitNext = switch -Wildcard ($exploit) {
-    'POSSIBLE COMPROMISE' { 'Isolate the server, preserve IIS logs, o_*.txt files and memory, and start incident response. Patching alone does not remove an attacker. If confirmed, rotate app pool and service credentials and regenerate ASP.NET machine keys.' }
-    'TARGETED*'           { 'Patching now stops new attempts but does not prove earlier ones failed. Review the host items, close the coverage gaps where possible and have the hits reviewed.' }
+    'POSSIBLE COMPROMISE' { 'Isolate the server, preserve IIS logs, o_*.txt files and memory, and start incident response. Patching alone does not remove an attacker. If confirmed, rotate app pool and service credentials and the ASP.NET machine keys, including auto-generated ones: stolen machine keys keep working after patching.' }
+    'TARGETED*'           { 'Patching now stops new attempts but does not prove earlier ones failed. Review the host items, close the coverage gaps where possible and have the hits reviewed. Stolen machine keys keep working after patching: once the hits are reviewed, rotate the ASP.NET machine keys, including auto-generated ones.' }
     'NO STRONG*'          { 'Review the medium items; escalate any you cannot explain.' }
     default               { 'No action beyond patching. Absence of indicators is not proof the server is clean.' }
 }
 
-Add-Finding Verdict Info 'Verdict: Vulnerable now?' "$exposure - $exposureWhy" $exposureNext
+Add-Finding Verdict Info 'Verdict: Vulnerable to NemesIIS (CVE-2026-142748)?' "$exposure - $exposureWhy" $exposureNext
+Add-Finding Verdict Info 'Verdict: Vulnerable to CVE-2026-105519?' "$iisExposure - $iisWhy" $iisNext
 Add-Finding Verdict Info 'Verdict: Exploited?' "$exploit - $exploitWhy" $exploitNext
 
 # ===========================================================================
@@ -646,17 +765,18 @@ function New-FindingTable {
 }
 
 $expClass = switch -Wildcard ($exposure) { 'VULNERABLE*' { 'bad' } 'NOT*' { 'good' } default { 'warn' } }
+$iisClass = switch -Wildcard ($iisExposure) { 'VULNERABLE*' { 'bad' } 'NOT*' { 'good' } default { 'warn' } }
 $expClass2 = switch -Wildcard ($exploit) { 'POSSIBLE*' { 'bad' } 'TARGETED*' { 'warn' } 'NO STRONG*' { 'warn' } default { 'good' } }
 $gapHtml = ''
 if ($gaps.Count) {
-    $gapHtml = "<div class='gaps'><b>What this run could not check</b> (limits the &quot;Exploited?&quot; answer):<ul>" +
+    $gapHtml = "<div class='gaps'><b>What this run could not check</b> (limits answer 3, &quot;Exploited?&quot;):<ul>" +
                (($gaps | ForEach-Object { "<li>$(ConvertTo-Html-Safe $_.Detail)</li>" }) -join '') + '</ul></div>'
 }
 
 $html = @"
 <!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta http-equiv="X-UA-Compatible" content="IE=edge">
-<title>NemesIIS triage - $(ConvertTo-Html-Safe $env:COMPUTERNAME)</title>
+<title>NemesIIS / CVE-2026-105519 triage - $(ConvertTo-Html-Safe $env:COMPUTERNAME)</title>
 <style>
 body { font-family: 'Segoe UI', Arial, sans-serif; margin: 0; background: #f4f5f7; color: #1f2328; }
 .wrap { max-width: 1100px; margin: 0 auto; padding: 24px; }
@@ -683,26 +803,30 @@ td { padding: 6px 8px; border-top: 1px solid #eaeef2; vertical-align: top; }
 .none { font-size: 13px; color: #57606a; background: #fff; padding: 8px; }
 .foot { margin-top: 32px; font-size: 12px; color: #57606a; }
 </style></head><body><div class="wrap">
-<h1>NemesIIS (CVE-2026-142748) triage: $(ConvertTo-Html-Safe $env:COMPUTERNAME)</h1>
+<h1>NemesIIS (CVE-2026-142748) and IIS CVE-2026-105519 triage: $(ConvertTo-Html-Safe $env:COMPUTERNAME)</h1>
 <div class="meta">$(ConvertTo-Html-Safe $os.Caption) build $build.$ubr &middot; Run $(Get-Date -Format 'yyyy-MM-dd HH:mm') local time &middot; Hunt window since $($Since.ToString('yyyy-MM-dd'))</div>
 
 <div class="cards">
-<div class="card $expClass"><div class="q">1. Is this server vulnerable now?</div>
+<div class="card $expClass"><div class="q">1. Vulnerable now to NemesIIS (CVE-2026-142748, .NET Framework update)?</div>
 <div class="a">$(ConvertTo-Html-Safe $exposure)</div><div>$(ConvertTo-Html-Safe $exposureWhy)</div>
 <div class="next"><b>Next:</b> $(ConvertTo-Html-Safe $exposureNext)</div></div>
 
-<div class="card $expClass2"><div class="q">2. Is there evidence it was exploited?</div>
+<div class="card $iisClass"><div class="q">2. Vulnerable now to CVE-2026-105519 (IIS, out-of-band Windows update)?</div>
+<div class="a">$(ConvertTo-Html-Safe $iisExposure)</div><div>$(ConvertTo-Html-Safe $iisWhy)</div>
+<div class="next"><b>Next:</b> $(ConvertTo-Html-Safe $iisNext)</div></div>
+
+<div class="card $expClass2"><div class="q">3. Is there evidence it was exploited?</div>
 <div class="a">$(ConvertTo-Html-Safe $exploit)</div><div>$(ConvertTo-Html-Safe $exploitWhy)</div>
 <div class="next"><b>Next:</b> $(ConvertTo-Html-Safe $exploitNext)</div></div>
 </div>
 $gapHtml
 
-$(New-FindingTable 'Exposure details' 'Patch level, ASP.NET presence and restart state behind answer 1.' ($Findings | Where-Object Category -eq 'Exposure') 'No exposure details recorded.')
+$(New-FindingTable 'Exposure details' 'Patch levels, ASP.NET presence, Forms authentication and restart state behind answers 1 and 2.' ($Findings | Where-Object Category -eq 'Exposure') 'No exposure details recorded.')
 $(New-FindingTable 'Exploit attempts in IIS / HTTPERR logs' 'Requests matching published NemesIIS patterns. High = arrived before the fix took effect, so it may have succeeded. Status codes do not show success.' ($Findings | Where-Object Category -eq 'Attempt') 'No log data.')
 $(New-FindingTable 'Evidence on the host' 'Files, processes, accounts, tasks, modules and network indicators of post-exploitation activity.' ($Findings | Where-Object Category -eq 'Host') 'No host evidence found.')
 
 <div class="foot">A High finding means investigate now; it is not proof of compromise on its own. No findings does not prove the server is clean
-(logging gaps, log rotation, attacker cleanup). Indicators as published on 2026-12-09.<br>
+(logging gaps, log rotation, attacker cleanup). Log indicators are the published NemesIIS patterns (as of 2026-12-09); none specific to CVE-2026-105519 had been published when this version was written. The host checks apply to both.<br>
 Full data: $(ConvertTo-Html-Safe $csvPath). This report can contain command lines, paths and file contents from this server: share it only through a secure channel.</div>
 </div></body></html>
 "@
@@ -711,10 +835,13 @@ $html | Out-File -FilePath $htmlPath -Encoding UTF8
 # Console summary
 $expColor  = @{ bad = 'Red'; warn = 'Yellow'; good = 'Green' }[$expClass]
 $expColor2 = @{ bad = 'Red'; warn = 'Yellow'; good = 'Green' }[$expClass2]
-Write-Host "`n==================== NemesIIS result for $env:COMPUTERNAME ====================" -ForegroundColor Cyan
-Write-Host "1. Vulnerable now?  " -NoNewline; Write-Host $exposure -ForegroundColor $expColor
+$iisColor  = @{ bad = 'Red'; warn = 'Yellow'; good = 'Green' }[$iisClass]
+Write-Host "`n==================== NemesIIS / CVE-2026-105519 result for $env:COMPUTERNAME ====================" -ForegroundColor Cyan
+Write-Host "1. Vulnerable to NemesIIS (CVE-2026-142748)?  " -NoNewline; Write-Host $exposure -ForegroundColor $expColor
 Write-Host "   $exposureWhy"
-Write-Host "2. Exploited?       " -NoNewline; Write-Host $exploit -ForegroundColor $expColor2
+Write-Host "2. Vulnerable to CVE-2026-105519 (IIS)?       " -NoNewline; Write-Host $iisExposure -ForegroundColor $iisColor
+Write-Host "   $iisWhy"
+Write-Host "3. Exploited?                                 " -NoNewline; Write-Host $exploit -ForegroundColor $expColor2
 Write-Host "   $exploitWhy"
 Write-Host "`nHTML report: $htmlPath"
 Write-Host "CSV data:    $csvPath"
