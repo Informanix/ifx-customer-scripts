@@ -13,3 +13,7 @@ EntraExports/
 accounts.raw.json
 accounts.partial.raw.json
 summary.json
+
+# Permission change history output includes user names, paths and permission entries.
+PermAudit_*/
+PermAudit_*.zip
