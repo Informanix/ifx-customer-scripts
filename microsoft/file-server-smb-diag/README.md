@@ -52,6 +52,7 @@ difference between the two runs is often the quickest way to the cause.
 | Filter drivers and agents | File-system filter drivers with their vendor, driver version and file date; Microsoft Defender scan state; running backup, security and auditing agent services with version and when each last started |
 | Network | Adapter link speed, duplex, driver versions, error and discard counts, advanced properties, RSS (flagged when disabled), offload, TCP settings, NIC teaming |
 | SMB | Server configuration (signing, encryption, SMB1), shares (encryption, caching, access-based enumeration), sessions and dialects, open files by client and by path, multichannel |
+| File Server Resource Manager | When FSRM is installed: classification rules, file management jobs (and whether one is running), quotas, auto-quotas and file screens; SRMSVC warnings and errors from the Application log with the affected volume's drive letter |
 | Domain, DNS, time | Domain secure channel, DNS lookup time for the domain, domain controller located, time sync status |
 | What is running | Running scheduled tasks, running services, processes by memory |
 | Event logs | System, Application, SMBServer (Operational, Connectivity, Security), StorPort and NTFS operational logs, grouped by source and event ID, with events that began partway through the window flagged. SMB logon failures (551), share access denials (1006), handle reopen failures (1016) and slow file system events (1020) broken down by user, share and client |
@@ -124,6 +125,8 @@ of the same name next to it.
 | `Findings.csv` | Every finding with severity and area |
 | `01_` to `10_` files | Raw data for each area (system, changes, storage, filter drivers, network, SMB, domain, running processes, events) |
 | `05_FilterDriverVendors.csv`, `05_SecurityAgents.csv` | Filter drivers with vendor, version and file date; agent services with version and start time |
+| `03_VolumeIds.csv` | Volume GUIDs mapped to drive letters, for events that name a volume by GUID |
+| `07_Fsrm.txt`, `10_FsrmEvents.csv` | FSRM configuration, and SRMSVC warnings and errors with the affected volumes |
 | `10_SmbEventBreakdown.csv` | SMB events 551, 1006, 1016 and 1020 by user, share and client |
 | `11_Counter*.csv`, `11_TopProcesses*.csv` | Counter summary, raw samples and top processes |
 | `11_SmbShareLatency.csv` | Per-share read and write latency, slow-read samples, pending requests and throughput |

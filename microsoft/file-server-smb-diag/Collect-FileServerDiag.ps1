@@ -13,6 +13,8 @@
         security/backup agent services with versions and start times, Defender status
       - Event log summary (System, Application, SMBServer, StorPort, NTFS), plus SMB
         access-denied, logon-failure and reopen-failure events broken down by user, share and client
+      - File Server Resource Manager: classification rules, file management jobs, quotas,
+        file screens, and SRMSVC warnings/errors mapped to drive letters
       - Recent changes: hotfixes, newly installed software, reboot state
       - Domain secure channel, DNS lookup time, time sync
       - Optionally (-FilterTrace), a short Windows Performance Recorder trace of
@@ -836,6 +838,82 @@ foreach ($e in $eventSummary) {
     elseif (($e.Provider -eq 'EventLog' -and $e.EventId -eq 6008) -or ($e.Provider -eq 'Microsoft-Windows-Kernel-Power' -and $e.EventId -eq 41)) {
         Add-Finding 'INFO' 'Events: reboots' "Unexpected shutdown: $tag"
     }
+}
+
+# ================================================================ 9b. File Server Resource Manager
+# Events name volumes by GUID (\\?\Volume{...}\); keep a map so they can be tied to drive letters.
+$volumeIds = Save-Csv '03_VolumeIds.csv' {
+    Get-Volume | Where-Object { $_.UniqueId } | Select-Object DriveLetter, FileSystemLabel, FileSystem,
+        @{n='SizeGB';e={[math]::Round($_.Size/1GB,1)}}, UniqueId
+}
+function Resolve-VolumeGuid([string]$Text) {
+    $out = @()
+    foreach ($m in [regex]::Matches($Text, '\{([0-9a-fA-F-]{36})\}')) {
+        $guid = $m.Groups[1].Value
+        $v = $volumeIds | Where-Object { $_.UniqueId -like "*$guid*" } | Select-Object -First 1
+        if ($v) { $out += $(if ($v.DriveLetter) { "$($v.DriveLetter): ($($v.FileSystemLabel))" } else { "volume $guid ($($v.FileSystemLabel), no drive letter)" }) }
+    }
+    ($out | Select-Object -Unique) -join ', '
+}
+
+if (Get-Command Get-FsrmClassificationRule -ErrorAction SilentlyContinue) {
+    Write-Step 'File Server Resource Manager'
+    $fsrm = [ordered]@{
+        ClassificationRules = @(Get-FsrmClassificationRule -ErrorAction SilentlyContinue)
+        FileManagementJobs  = @(Get-FsrmFileManagementJob -ErrorAction SilentlyContinue)
+        Quotas              = @(Get-FsrmQuota -ErrorAction SilentlyContinue)
+        AutoQuotas          = @(Get-FsrmAutoQuota -ErrorAction SilentlyContinue)
+        FileScreens         = @(Get-FsrmFileScreen -ErrorAction SilentlyContinue)
+    }
+    Save-Text '07_Fsrm.txt' {
+        foreach ($k in $fsrm.Keys) { "{0,-20} {1}" -f $k, $fsrm[$k].Count }
+        ''
+        'Classification rules:'
+        $fsrm.ClassificationRules | Select-Object Name, Disabled, Namespace, ClassificationMechanism, Property, ReevaluateProperty | Format-Table -AutoSize
+        'File management jobs:'
+        $fsrm.FileManagementJobs | Select-Object Name, Disabled, Namespace, Continuous, @{n='Schedule';e={$_.Schedule.Time}}, LastRun, RunningStatus | Format-Table -AutoSize
+        'Classification schedule and settings:'
+        Get-FsrmClassification -ErrorAction SilentlyContinue | Format-List *
+        Get-FsrmSetting -ErrorAction SilentlyContinue | Select-Object ReportLocationIncident, ReportLocationScheduled, ReportLocationOnDemand | Format-List
+    }
+
+    # SRMSVC warnings and errors (the event summary keeps only Application errors, not warnings).
+    $srmEvents = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'SRMSVC'; Level = 1, 2, 3; StartTime = $since } -MaxEvents $maxEventsPerLog -ErrorAction SilentlyContinue)
+    $srmSummary = @($srmEvents | Group-Object Id | ForEach-Object {
+        $g    = @($_.Group | Sort-Object TimeCreated)
+        $msg  = ([string]$g[-1].Message) -replace '\s+', ' '
+        $vols = (@($g | ForEach-Object { Resolve-VolumeGuid ([string]$_.Message) } | Where-Object { $_ }) | Select-Object -Unique) -join ', '
+        [pscustomobject]@{
+            EventId       = $g[0].Id
+            Level         = $g[-1].LevelDisplayName
+            Count         = $_.Count
+            FirstSeen     = $g[0].TimeCreated
+            LastSeen      = $g[-1].TimeCreated
+            Volumes       = $vols
+            SampleMessage = $(if ($msg.Length -gt 300) { $msg.Substring(0, 300) } else { $msg })
+        }
+    } | Sort-Object Count -Descending)
+    if ($srmSummary.Count -gt 0) { $srmSummary | Export-Csv (Join-Path $OutDir '10_FsrmEvents.csv') -NoTypeInformation -Encoding UTF8 }
+
+    $classInUse = @($fsrm.ClassificationRules | Where-Object { -not $_.Disabled }).Count + @($fsrm.FileManagementJobs | Where-Object { -not $_.Disabled }).Count
+    foreach ($s in $srmSummary) {
+        $where = $(if ($s.Volumes) { " on $($s.Volumes)" } else { '' })
+        $text  = "SRMSVC $($s.EventId) ($($s.Level)) x$($s.Count)$where, first $(([datetime]$s.FirstSeen).ToString('yyyy-MM-dd HH:mm')), last $(([datetime]$s.LastSeen).ToString('yyyy-MM-dd HH:mm'))."
+        if ($s.EventId -eq 8228) {
+            $text += ' FSRM could not open its change-tracking file under System Volume Information\SRM (locked by another program, usually antivirus or backup, or SYSTEM lacks access).'
+            if ($classInUse -gt 0) { $text += " Classification rules or file management jobs are in use ($classInUse enabled), so check that antivirus excludes System Volume Information\SRM." }
+            else                   { $text += ' No classification rules or file management jobs are enabled, so this is usually harmless.' }
+        }
+        $sev = $(if ($s.Level -match 'Error|Critical' -or ($s.EventId -eq 8228 -and $classInUse -gt 0 -and $s.Count -ge 10)) { 'WARN' } else { 'INFO' })
+        Add-Finding $sev 'FSRM' $text
+    }
+
+    # FSRM's own filter drivers sit in the I/O path only when screens or quotas are attached to a volume.
+    $fsrmFilters = @($fltRows | Where-Object { $_.Filter -in 'Datascrn', 'Quota' } | ForEach-Object { "$($_.Filter) $($_.Instances) instance(s)" }) -join ', '
+    Add-Finding 'INFO' 'FSRM' ("FSRM configuration: $($fsrm.ClassificationRules.Count) classification rules, $($fsrm.FileManagementJobs.Count) file management jobs, " +
+        "$($fsrm.Quotas.Count) quotas, $($fsrm.AutoQuotas.Count) auto-quotas, $($fsrm.FileScreens.Count) file screens. Filter drivers: $(if ($fsrmFilters) { $fsrmFilters } else { 'not loaded' }). See 07_Fsrm.txt.")
+    $runningJobs = @($fsrm.FileManagementJobs | Where-Object { "$($_.RunningStatus)" -match 'Running' })
+    if ($runningJobs.Count -gt 0) { Add-Finding 'WARN' 'FSRM' "File management job(s) running now: $(($runningJobs.Name) -join ', '). They walk the whole namespace and add I/O." }
 }
 
 # ================================================================ 10. summary
