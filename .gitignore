@@ -4,6 +4,10 @@
 *.log
 .DS_Store
 
+# File server diagnostics include server, user and client names, paths and event text.
+FileServerDiag_*/
+FileServerDiag_*.zip
+
 # Entra account exports include identity and sign-in information.
 EntraExports/
 accounts.raw.json
