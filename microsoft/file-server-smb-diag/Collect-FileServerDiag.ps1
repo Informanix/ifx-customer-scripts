@@ -262,7 +262,7 @@ foreach ($s in Get-Stat '\network interface(*)\bytes total/sec') {
 foreach ($s in Get-Stat '\network interface(*)\output queue length') {
     if ($s.Avg -gt 2) { Add-Finding 'WARN' 'Network' "NIC [$($s.Instance)] output queue averages $($s.Avg)." }
 }
-foreach ($s in (Get-Stat '\network interface(*)\packets received errors') + (Get-Stat '\network interface(*)\packets*discarded')) {
+foreach ($s in @(Get-Stat '\network interface(*)\packets received errors') + @(Get-Stat '\network interface(*)\packets*discarded')) {
     if ($s.Max -gt 0) { Add-Finding 'WARN' 'Network' "$($s.Counter) [$($s.Instance)] non-zero during sampling (max $([math]::Round($s.Max,2))/s)." }
 }
 $sent = Get-Stat '\tcpv4\segments sent/sec' | Select-Object -First 1
@@ -282,7 +282,7 @@ foreach ($s in $smbShareLatency) {
 foreach ($s in Get-Stat '\smb server shares(*)\current pending requests') {
     if ($s.Instance -ne '_total' -and $s.Avg -gt 5) { Add-Finding 'WARN' 'SMB latency' "Share [$($s.Instance)] averages $($s.Avg) pending requests." }
 }
-foreach ($s in (Get-Stat '\server\work item shortages') + (Get-Stat '\server\pool*failures')) {
+foreach ($s in @(Get-Stat '\server\work item shortages') + @(Get-Stat '\server\pool*failures')) {
     if ($s.Max -gt 0) { Add-Finding 'HIGH' 'SMB server' "$($s.Counter) is non-zero ($($s.Max))." }
 }
 
@@ -581,7 +581,7 @@ $summaryPath = Join-Path $OutDir 'Summary.txt'
     foreach ($p in '\processor(_total)\% processor time', '\memory\available mbytes', '\tcpv4\segments retransmitted/sec') {
         Get-Stat $p | ForEach-Object { "{0,-55} {1,10} / {2,-10}" -f $_.Counter, $_.Avg, $_.Max }
     }
-    (Get-Stat '\physicaldisk(*)\avg. disk sec/*') + (Get-Stat '\smb server shares(*)\avg. sec/data request') |
+    @(Get-Stat '\physicaldisk(*)\avg. disk sec/*') + @(Get-Stat '\smb server shares(*)\avg. sec/data request') |
         Where-Object { $_.Instance -ne '_total' } |
         ForEach-Object { "{0,-55} {1,10} ms / {2,-10} ms" -f "$($_.Counter) [$($_.Instance)]", [math]::Round($_.Avg*1000,1), [math]::Round($_.Max*1000,1) }
     ''
