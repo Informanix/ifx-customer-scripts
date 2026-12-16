@@ -37,7 +37,7 @@ window in its folder and run:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\Get-PermissionChangeHistory.ps1 -Path 'D:\Shares\Finance' -Start '2026-12-15 06:00' -End '2026-12-15 18:00'
+.\Get-PermissionChangeHistory.ps1 -Path 'D:\Shares\Finance' -Start '2026-03-02 08:00' -End '2026-03-02 17:00'
 ```
 
 | Option | Effect |
