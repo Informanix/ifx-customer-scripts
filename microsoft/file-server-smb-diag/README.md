@@ -35,6 +35,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 | `-EventHours 168` | How far back to read the event logs (default 72) |
 | `-ChangeDays 30` | How far back to look for updates and newly installed software (default 30) |
 | `-OutputRoot D:\Diag` | Folder for the results (default `C:\Temp`) |
+| `-NoLaunch` | Do not open the HTML report when finished (for RMM or other unattended runs) |
 
 If you can, run it a second time when the server is behaving normally. The
 difference between the two runs is often the quickest way to the cause.
@@ -56,8 +57,12 @@ difference between the two runs is often the quickest way to the cause.
 
 ## How to read the results
 
-Open `Summary.txt` first. It lists flagged findings in three levels, followed by
-the key latency figures and the top processes by CPU and I/O during sampling.
+`Report.html` opens automatically when the script finishes. It is self-contained
+and needs no internet access; on Server Core with no browser, copy it to a
+workstation. It shows the flagged findings, a latency table for every disk and
+share, charts of disk latency, SMB latency, CPU and network throughput over the
+sampling window, top processes, volumes, network adapters, SMB configuration and
+an event log summary. `Summary.txt` has the findings and key figures as plain text.
 
 | Severity | Meaning |
 | --- | --- |
@@ -84,7 +89,8 @@ of the same name next to it.
 
 | File | Contents |
 | --- | --- |
-| `Summary.txt` | Flagged findings, key counters, top processes |
+| `Report.html` | Readable report with findings, latency tables and charts; opens automatically through Explorer, so the browser does not run as Administrator |
+| `Summary.txt` | Flagged findings, key counters, top processes as plain text |
 | `Findings.csv` | Every finding with severity and area |
 | `01_` to `10_` files | Raw data for each area (system, changes, storage, filter drivers, network, SMB, domain, running processes, events) |
 | `11_Counter*.csv`, `11_TopProcesses*.csv` | Counter summary, raw samples and top processes |
