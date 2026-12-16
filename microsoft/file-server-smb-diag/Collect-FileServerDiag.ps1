@@ -5,14 +5,18 @@
 .DESCRIPTION
     Run this on the file server in an elevated PowerShell window while users are
     seeing the slowness. It changes nothing on the server. It collects:
-      - Live performance counters (CPU, memory, disk latency, NIC, TCP, SMB share latency, per-process CPU/IO)
+      - Live performance counters (CPU, memory, disk latency, NIC, TCP, SMB share read and write latency, per-process CPU/IO)
       - Storage health, free space, VSS shadow storage, dedup jobs
-      - NIC link speed/duplex, errors/discards, driver versions, advanced properties
+      - NIC link speed/duplex, errors/discards, RSS, driver versions, advanced properties
       - SMB server config, shares, sessions, open files, multichannel
-      - File-system filter drivers (AV / backup / DLP), Defender status, backup agents
-      - Event log summary (System, Application, SMBServer, StorPort, NTFS)
+      - File-system filter drivers mapped to their vendor, driver versions and dates,
+        security/backup agent services with versions and start times, Defender status
+      - Event log summary (System, Application, SMBServer, StorPort, NTFS), plus SMB
+        access-denied, logon-failure and reopen-failure events broken down by user, share and client
       - Recent changes: hotfixes, newly installed software, reboot state
       - Domain secure channel, DNS lookup time, time sync
+      - Optionally (-FilterTrace), a short Windows Performance Recorder trace of
+        file-system filter driver (minifilter) delays
     It writes Summary.txt with flagged findings, then zips the whole folder.
     Nothing is sent to Informanix automatically: send the zip to your Informanix contact yourself.
 
@@ -25,19 +29,33 @@
 .PARAMETER ChangeDays
     How far back to look for updates and newly installed software. Default 30 days.
 
+.PARAMETER FilterTrace
+    Also record a Windows Performance Recorder (WPR) minifilter trace, after the
+    counter sampling. It shows how long each file-system filter driver (antivirus,
+    backup, DLP) adds to every file operation. Off by default. Starting a trace
+    session is the only thing this script does that adds load, and the .etl file
+    contains the names of files opened during the trace.
+
+.PARAMETER FilterTraceSeconds
+    How long to record the -FilterTrace trace. Default 60 seconds.
+
 .EXAMPLE
     .\Collect-FileServerDiag.ps1
 .EXAMPLE
     .\Collect-FileServerDiag.ps1 -SampleSeconds 300 -EventHours 168 -OutputRoot D:\Diag
+.EXAMPLE
+    .\Collect-FileServerDiag.ps1 -FilterTrace -FilterTraceSeconds 90
 #>
 #Requires -RunAsAdministrator
 [CmdletBinding()]
 param(
-    [int]$SampleSeconds  = 180,
-    [int]$SampleInterval = 2,
-    [int]$EventHours     = 72,
-    [int]$ChangeDays     = 30,
-    [string]$OutputRoot  = 'C:\Temp'
+    [int]$SampleSeconds      = 180,
+    [int]$SampleInterval     = 2,
+    [int]$EventHours         = 72,
+    [int]$ChangeDays         = 30,
+    [string]$OutputRoot      = 'C:\Temp',
+    [switch]$FilterTrace,
+    [int]$FilterTraceSeconds = 60
 )
 
 $ErrorActionPreference = 'Continue'
@@ -90,7 +108,10 @@ $totalMemMB = [math]::Round($cs.TotalPhysicalMemory / 1MB)
 Write-Host ''
 Write-Host "File server diagnostic collection on $env:COMPUTERNAME" -ForegroundColor Green
 Write-Host "Output folder: $OutDir"
-Write-Host "Counter sampling: $SampleSeconds s. Expect about $([math]::Ceiling($SampleSeconds/60) + 2) minutes in total. Nothing on the server is changed."
+$traceNote = ''
+if ($FilterTrace) { $traceNote = " Then a $FilterTraceSeconds s minifilter trace." }
+$expectMinutes = [math]::Ceiling(($SampleSeconds + $(if ($FilterTrace) { $FilterTraceSeconds + 60 } else { 0 })) / 60) + 2
+Write-Host "Counter sampling: $SampleSeconds s.$traceNote Expect about $expectMinutes minutes in total. Nothing on the server is changed."
 Write-Host ''
 
 # ================================================================ 1. performance counters (first, before inventory adds load)
@@ -262,8 +283,11 @@ foreach ($s in Get-Stat '\network interface(*)\bytes total/sec') {
 foreach ($s in Get-Stat '\network interface(*)\output queue length') {
     if ($s.Avg -gt 2) { Add-Finding 'WARN' 'Network' "NIC [$($s.Instance)] output queue averages $($s.Avg)." }
 }
+# Packets Received Errors / Received Discarded / Outbound Discarded are running totals since the
+# adapter came up, not rates. Only growth during the sampling window means packets were lost now.
 foreach ($s in @(Get-Stat '\network interface(*)\packets received errors') + @(Get-Stat '\network interface(*)\packets*discarded')) {
-    if ($s.Max -gt 0) { Add-Finding 'WARN' 'Network' "$($s.Counter) [$($s.Instance)] non-zero during sampling (max $([math]::Round($s.Max,2))/s)." }
+    $growth = [math]::Round($s.Max - $s.Min)
+    if ($growth -gt 0) { Add-Finding 'WARN' 'Network' "$($s.Counter) [$($s.Instance)] grew by $growth during the $SampleSeconds s sample (total since link up: $([math]::Round($s.Max)))." }
 }
 $sent = Get-Stat '\tcpv4\segments sent/sec' | Select-Object -First 1
 $retr = Get-Stat '\tcpv4\segments retransmitted/sec' | Select-Object -First 1
@@ -273,17 +297,112 @@ if ($sent -and $retr -and $sent.Avg -gt 0) {
     elseif ($ratio -ge 0.5) { Add-Finding 'INFO' 'Network' "TCP retransmission rate $ratio% of segments sent." }
 }
 
-$smbShareLatency = @(Get-Stat '\smb server shares(*)\avg. sec/data request' | Where-Object { $_.Instance -ne '_total' })
-foreach ($s in $smbShareLatency) {
-    $avgMs = [math]::Round($s.Avg * 1000, 1); $maxMs = [math]::Round($s.Max * 1000, 1)
-    if     ($avgMs -ge 50) { Add-Finding 'HIGH' 'SMB latency' "Share [$($s.Instance)] avg $avgMs ms per request (max $maxMs ms)." }
-    elseif ($avgMs -ge 20) { Add-Finding 'WARN' 'SMB latency' "Share [$($s.Instance)] avg $avgMs ms per request (max $maxMs ms)." }
+# --- SMB share latency, reads and writes separately
+# Reads and writes fail differently: slow reads with fast writes and fast disks point at on-access
+# scanning in a filter driver, or at sending data back to clients over slow or lossy links.
+$slowReadSamples = @{}
+foreach ($r in $rows) {
+    if ($r.Counter -like '\smb server shares(*)\avg. sec/read' -and $r.Value -ge 1) {
+        $slowReadSamples[$r.Counter] = 1 + [int]$slowReadSamples[$r.Counter]
+    }
 }
-foreach ($s in Get-Stat '\smb server shares(*)\current pending requests') {
-    if ($s.Instance -ne '_total' -and $s.Avg -gt 5) { Add-Finding 'WARN' 'SMB latency' "Share [$($s.Instance)] averages $($s.Avg) pending requests." }
+$sampleCount = @($samples).Count
+function Get-ShareStat([string]$Share, [string]$Name) {
+    Get-Stat ("\smb server shares($Share)\$Name") | Select-Object -First 1
+}
+$shareLatency = @(Get-Stat '\smb server shares(*)\avg. sec/data request' |
+    Where-Object { $_.Instance -ne '_total' } | ForEach-Object {
+        $inst  = $_.Instance
+        $rd    = Get-ShareStat $inst 'avg. sec/read'
+        $wr    = Get-ShareStat $inst 'avg. sec/write'
+        $pend  = Get-ShareStat $inst 'current pending requests'
+        $bytes = Get-ShareStat $inst 'data bytes/sec'
+        [pscustomobject]@{
+            Share             = $inst
+            RequestAvgMs      = [math]::Round($_.Avg * 1000, 1)
+            RequestMaxMs      = [math]::Round($_.Max * 1000, 1)
+            ReadAvgMs         = $(if ($rd) { [math]::Round($rd.Avg * 1000, 1) })
+            ReadMaxMs         = $(if ($rd) { [math]::Round($rd.Max * 1000, 1) })
+            ReadSamplesOver1s = $(if ($rd) { [int]$slowReadSamples[$rd.Counter] })
+            WriteAvgMs        = $(if ($wr) { [math]::Round($wr.Avg * 1000, 1) })
+            WriteMaxMs        = $(if ($wr) { [math]::Round($wr.Max * 1000, 1) })
+            PendingAvg        = $(if ($pend) { [math]::Round($pend.Avg, 1) })
+            DataKBps          = $(if ($bytes) { [math]::Round($bytes.Avg / 1KB, 1) })
+        }
+    })
+$shareLatency | Sort-Object RequestAvgMs -Descending |
+    Export-Csv (Join-Path $OutDir '11_SmbShareLatency.csv') -NoTypeInformation -Encoding UTF8
+
+foreach ($s in $shareLatency) {
+    $detail = "requests avg $($s.RequestAvgMs) ms (max $($s.RequestMaxMs) ms)"
+    if ($s.ReadAvgMs -ne $null)  { $detail += "; reads avg $($s.ReadAvgMs) ms (max $($s.ReadMaxMs) ms, $($s.ReadSamplesOver1s) of $sampleCount samples over 1 s)" }
+    if ($s.WriteMaxMs -gt 0)     { $detail += "; writes avg $($s.WriteAvgMs) ms (max $($s.WriteMaxMs) ms)" }
+    elseif ($s.WriteAvgMs -ne $null) { $detail += '; no writes measured' }
+    if     ($s.RequestAvgMs -ge 50) { Add-Finding 'HIGH' 'SMB latency' "Share [$($s.Share)] $detail." }
+    elseif ($s.RequestAvgMs -ge 20) { Add-Finding 'WARN' 'SMB latency' "Share [$($s.Share)] $detail." }
+}
+# Pending requests include long-lived change notifications held by every open Explorer window,
+# so a busy share always shows some. Treat it as context and judge by latency.
+foreach ($s in $shareLatency) {
+    if ($s.PendingAvg -gt 5) { Add-Finding 'INFO' 'SMB latency' "Share [$($s.Share)] averages $($s.PendingAvg) pending requests. This includes change notifications held open by Explorer windows; judge by the latency figures first." }
+}
+
+# --- pattern: slow SMB reads, fast SMB writes, fast disks
+$diskReadAvgMs = @(Get-Stat '\physicaldisk(*)\avg. disk sec/read' | Where-Object { $_.Instance -ne '_total' } |
+    ForEach-Object { $_.Avg * 1000 } | Measure-Object -Maximum).Maximum
+if ($diskReadAvgMs -eq $null) { $diskReadAvgMs = 0 }
+# A share with no writes during sampling shows 0 ms write latency; that is no evidence, so the
+# pattern needs at least one slow-read share where writes were actually measured and were fast.
+$slowReadShares = @($shareLatency | Where-Object { $_.ReadAvgMs -ne $null -and $_.ReadAvgMs -ge 50 -and ($_.WriteMaxMs -eq 0 -or $_.WriteAvgMs -lt 20) })
+$fastWriteSeen  = @($slowReadShares | Where-Object { $_.WriteMaxMs -gt 0 }).Count -gt 0
+if ($fastWriteSeen -and $diskReadAvgMs -lt 20) {
+    $list = ($slowReadShares | ForEach-Object {
+        $w = $(if ($_.WriteMaxMs -gt 0) { "writes $($_.WriteAvgMs) ms" } else { 'no writes' })
+        "$($_.Share) reads $($_.ReadAvgMs) ms / $w"
+    }) -join '; '
+    Add-Finding 'HIGH' 'Pattern' ("SMB reads are slow while SMB writes and the disks are fast ($list; slowest disk read average $([math]::Round($diskReadAvgMs,1)) ms). " +
+        "The delay is on the read path above the disk: on-access scanning by a file-system filter driver (see 05_FilterDriverVendors.csv), " +
+        "or sending data back to clients over slow or lossy links (see the TCP retransmission finding). " +
+        "To separate them, time the same file copy from a client on the server's subnet and from a remote site, and run again with -FilterTrace.")
 }
 foreach ($s in @(Get-Stat '\server\work item shortages') + @(Get-Stat '\server\pool*failures')) {
     if ($s.Max -gt 0) { Add-Finding 'HIGH' 'SMB server' "$($s.Counter) is non-zero ($($s.Max))." }
+}
+
+# ================================================================ 1b. optional minifilter trace
+if ($FilterTrace) {
+    Write-Step "Recording a $FilterTraceSeconds s minifilter trace (Windows Performance Recorder)"
+    $wpr = Get-Command wpr.exe -ErrorAction SilentlyContinue
+    $etl = Join-Path $OutDir '12_MinifilterTrace.etl'
+    if (-not $wpr) {
+        Add-Finding 'INFO' 'Filter trace' 'wpr.exe was not found on this server, so no minifilter trace was recorded.'
+    }
+    elseif ((& $wpr.Source -status 2>&1 | Out-String) -match 'WPR is recording') {
+        Add-Finding 'INFO' 'Filter trace' 'Another Windows Performance Recorder trace is already running, so no minifilter trace was recorded. Stop it and run again with -FilterTrace.'
+    }
+    else {
+        $startOut = & $wpr.Source -start minifilter -filemode 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0) {
+            Add-Finding 'INFO' 'Filter trace' "wpr could not start the minifilter trace: $($startOut.Trim())"
+        }
+        else {
+            try {
+                Start-Sleep -Seconds $FilterTraceSeconds
+                $stopOut = & $wpr.Source -stop $etl 2>&1 | Out-String
+                if (Test-Path $etl) {
+                    $etlMB = [math]::Round((Get-Item $etl).Length / 1MB, 1)
+                    Add-Finding 'INFO' 'Filter trace' "Minifilter trace recorded: 12_MinifilterTrace.etl ($etlMB MB, $FilterTraceSeconds s). Open it in Windows Performance Analyzer, Storage > Mini-Filter Delays, grouped by filter name, to see how long each filter driver added."
+                }
+                else {
+                    Add-Finding 'INFO' 'Filter trace' "wpr did not save the trace: $($stopOut.Trim())"
+                }
+            }
+            finally {
+                # Never leave a trace session running if the script is interrupted.
+                if (-not (Test-Path $etl)) { & $wpr.Source -cancel 2>&1 | Out-Null }
+            }
+        }
+    }
 }
 
 # ================================================================ 2. system, platform, recent changes
@@ -375,8 +494,52 @@ $msFilters = 'bindflt','CldFlt','Dedup','DfsrRo','Datascrn','FileCrypt','FileInf
              'UCPD','wcifs','WdFilter','Wof','applockerfltr','bfs','MsSecFlt','iorate','Ntfs','SFTFS','ProjFS','PrjFlt','gameflt','ReFS'
 $fltNames = @($flt | Select-Object -Skip 3 | ForEach-Object { ($_.Trim() -split '\s+')[0] } | Where-Object { $_ -and $_ -notmatch '^-+$' })
 $thirdParty = @($fltNames | Where-Object { $msFilters -notcontains $_ })
+
+# Known filter driver names by vendor. Unlisted third-party filters are reported as 'Unknown';
+# the driver file's company name usually identifies them.
+$filterVendors = @{
+    'tmeyes' = 'Trend Micro'; 'TmKmSnsr' = 'Trend Micro'; 'tmevtmgr' = 'Trend Micro'; 'tmactmon' = 'Trend Micro'
+    'TmXPFlt' = 'Trend Micro'; 'TmPreFilter' = 'Trend Micro'; 'tmumh' = 'Trend Micro'
+    'CSAgent' = 'CrowdStrike'; 'SentinelMonitor' = 'SentinelOne'; 'SophosED' = 'Sophos'; 'savonaccess' = 'Sophos'
+    'WdFilter' = 'Microsoft Defender'; 'MsSecFlt' = 'Microsoft Defender'; 'mfehidk' = 'Trellix/McAfee'
+    'carbonblackk' = 'Carbon Black'; 'CyOptics' = 'Cylance'; 'CyProtectDrv' = 'Cylance'
+}
+$fltRows = @($flt | Select-Object -Skip 3 | ForEach-Object {
+    $parts = $_.Trim() -split '\s+'
+    if ($parts.Count -ge 3 -and $parts[0] -notmatch '^-+$') {
+        $name    = $parts[0]
+        $drv     = Get-CimInstance Win32_SystemDriver -Filter "Name='$name'" -ErrorAction SilentlyContinue
+        $file    = $null
+        if ($drv -and $drv.PathName) {
+            $p = $drv.PathName -replace '^\\\?\?\\', '' -replace '^\\SystemRoot', $env:SystemRoot -replace '^System32', (Join-Path $env:SystemRoot 'System32')
+            $file = Get-Item -LiteralPath $p -ErrorAction SilentlyContinue
+        }
+        $vendor = $filterVendors[$name]
+        if (-not $vendor) { $vendor = $(if ($msFilters -contains $name) { 'Microsoft' } else { 'Unknown' }) }
+        [pscustomobject]@{
+            Filter        = $name
+            Instances     = $parts[1]
+            Altitude      = $parts[2]
+            Vendor        = $vendor
+            Company       = $(if ($file) { $file.VersionInfo.CompanyName })
+            FileVersion   = $(if ($file) { $file.VersionInfo.FileVersion })
+            FileDate      = $(if ($file) { $file.LastWriteTime })
+            DriverPath    = $(if ($drv) { $drv.PathName })
+        }
+    }
+})
+$fltRows | Export-Csv (Join-Path $OutDir '05_FilterDriverVendors.csv') -NoTypeInformation -Encoding UTF8
 if ($thirdParty.Count -gt 0) {
-    Add-Finding 'INFO' 'Filter drivers' "Non-Microsoft file-system filter drivers loaded: $($thirdParty -join ', '). AV, backup, DLP and auditing filters sit in every SMB read/write and are a common cause of sudden slowness after an agent update."
+    $desc = ($fltRows | Where-Object { $thirdParty -contains $_.Filter } | ForEach-Object {
+        $v = $_.Vendor; if ($v -eq 'Unknown' -and $_.Company) { $v = $_.Company }
+        "$($_.Filter) ($v)"
+    }) -join ', '
+    Add-Finding 'INFO' 'Filter drivers' "Non-Microsoft file-system filter drivers loaded: $desc. AV, backup, DLP and auditing filters sit in every SMB read/write and are a common cause of sudden slowness after an agent update."
+}
+foreach ($f in $fltRows) {
+    if ($f.Vendor -ne 'Microsoft' -and $f.FileDate -and ([datetime]$f.FileDate) -ge $cutoff) {
+        Add-Finding 'WARN' 'Filter drivers' "Filter driver $($f.Filter) ($($f.Vendor)) changed on $(([datetime]$f.FileDate).ToString('yyyy-MM-dd HH:mm')), version $($f.FileVersion). Compare with when the slowness started."
+    }
 }
 
 if (Get-Command Get-MpComputerStatus -ErrorAction SilentlyContinue) {
@@ -393,10 +556,39 @@ if (Get-Command Get-MpComputerStatus -ErrorAction SilentlyContinue) {
     }
 }
 
-$agentPattern = 'Veeam|Rubrik|Commvault|^cv|Cohesity|Acronis|Datto|beremote|bengine|ArcServe|wbengine|Unitrends|Druva|NetBackup|bpbkar|Avamar|Carbonite|CrowdStrike|CSFalcon|SentinelAgent|Sophos|SavService|Cylance|ccSvcHst|McAfee|mfe|Trend|ds_agent|TmCCSF|Varonis|Netwrix|Lepide|Zscaler|ZSA'
+$agentPattern = 'Veeam|Rubrik|Commvault|^cv|Cohesity|Acronis|Datto|beremote|bengine|ArcServe|wbengine|Unitrends|Druva|NetBackup|bpbkar|Avamar|Carbonite|CrowdStrike|CSFalcon|SentinelAgent|Sentinel|Sophos|SavService|Cylance|ccSvcHst|McAfee|Trellix|mfe|Trend|ds_agent|^dsa$|coreServiceShell|Amsp|CloudEndpointService|EndpointBasecamp|PccNTMon|TmListen|ntrtscan|TmCCSF|Carbon ?Black|RepMgr|Varonis|Netwrix|Lepide|Zscaler|ZSA'
 $agents = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match $agentPattern } |
     Group-Object ProcessName | ForEach-Object { $_.Name })
 if ($agents.Count -gt 0) { Add-Finding 'INFO' 'Agents' "Security/backup/auditing agent processes running: $($agents -join ', '). Check for a backup job or scan running during business hours, or a recent agent update." }
+
+# Agent services with version and when their process last started. A security agent that
+# restarted days after the last reboot has usually been updated or reconfigured.
+$agentServices = Save-Csv '05_SecurityAgents.csv' {
+    Get-CimInstance Win32_Service | Where-Object {
+        $_.State -eq 'Running' -and ("$($_.Name) $($_.DisplayName) $($_.PathName)" -match $agentPattern)
+    } | ForEach-Object {
+        $svc  = $_
+        $proc = Get-Process -Id $svc.ProcessId -ErrorAction SilentlyContinue
+        $exe  = $null
+        if ($svc.PathName -match '^\s*"([^"]+)"') { $exe = $Matches[1] }
+        elseif ($svc.PathName) { $exe = ($svc.PathName -split '\s+')[0] }
+        $item = $(if ($exe) { Get-Item -LiteralPath $exe -ErrorAction SilentlyContinue })
+        [pscustomobject]@{
+            Service      = $svc.Name
+            DisplayName  = $svc.DisplayName
+            Company      = $(if ($item) { $item.VersionInfo.CompanyName })
+            FileVersion  = $(if ($item) { $item.VersionInfo.FileVersion })
+            ProcessStart = $(if ($proc) { $proc.StartTime })
+            Executable   = $exe
+        }
+    } | Sort-Object Company, Service
+}
+$bootPlusHour = $os.LastBootUpTime.AddHours(1)
+$restarted = @($agentServices | Where-Object { $_.ProcessStart -and ([datetime]$_.ProcessStart) -gt $bootPlusHour -and ([datetime]$_.ProcessStart) -ge $cutoff })
+if ($restarted.Count -gt 0) {
+    $list = ($restarted | Sort-Object ProcessStart | ForEach-Object { "$($_.DisplayName) $($_.FileVersion) at $(([datetime]$_.ProcessStart).ToString('yyyy-MM-dd HH:mm'))" }) -join '; '
+    Add-Finding 'WARN' 'Agents' "Security/backup agent services started after the last boot (usually an update or reconfiguration): $list. Compare with when the slowness started."
+}
 
 # ================================================================ 5. network
 Write-Step 'Network adapters'
@@ -421,6 +613,14 @@ foreach ($n in $nstats) {
     }
 }
 Save-Csv '06_NetAdapterAdvanced.csv' { Get-NetAdapterAdvancedProperty | Select-Object Name, DisplayName, DisplayValue } | Out-Null
+if ($cores -gt 1) {
+    $upNames = @($nics | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { $_.Name })
+    foreach ($r in @(Get-NetAdapterRss -ErrorAction SilentlyContinue | Where-Object { $upNames -contains $_.Name })) {
+        if (-not $r.Enabled) {
+            Add-Finding 'WARN' 'Network' "Receive Side Scaling is disabled on adapter '$($r.Name)', so all incoming network processing runs on one of the $cores CPUs. On a busy file server enable it (Enable-NetAdapterRss) in a maintenance window."
+        }
+    }
+}
 Save-Text '06_NetConfig.txt' {
     Get-NetIPConfiguration -Detailed
     Get-NetAdapterRss | Format-List Name, Enabled, BaseProcessorNumber, MaxProcessors, NumberOfReceiveQueues, Profile
@@ -501,10 +701,16 @@ Save-Text '09_ProcessesByMemory.txt' {
 
 # ================================================================ 9. event logs
 Write-Step "Event logs (last $EventHours hours)"
+$maxEventsPerLog = 50000
+$cappedLogs = New-Object System.Collections.Generic.List[string]
 function Get-EventSummary([string]$LogName, [int[]]$Levels) {
     $filter = @{ LogName = $LogName; StartTime = $since }
     if ($Levels) { $filter.Level = $Levels }
-    $ev = @(Get-WinEvent -FilterHashtable $filter -MaxEvents 5000 -ErrorAction SilentlyContinue)
+    # Get-WinEvent returns newest first. If the cap is reached, the oldest events in the window are
+    # missing, so FirstSeen is only the oldest event read, not when the problem started.
+    $ev = @(Get-WinEvent -FilterHashtable $filter -MaxEvents $maxEventsPerLog -ErrorAction SilentlyContinue)
+    $capped = $ev.Count -ge $maxEventsPerLog
+    if ($capped) { $cappedLogs.Add($LogName) }
     $ev | Group-Object ProviderName, Id | ForEach-Object {
         $sortedGroup = @($_.Group | Sort-Object TimeCreated)
         $last = $sortedGroup[-1]
@@ -518,7 +724,52 @@ function Get-EventSummary([string]$LogName, [int[]]$Levels) {
             Count         = $_.Count
             FirstSeen     = $sortedGroup[0].TimeCreated
             LastSeen      = $last.TimeCreated
+            LogCapped     = $capped
             SampleMessage = $msg
+        }
+    }
+}
+
+# SMB server events that name a user, share and client: break them down so one noisy service
+# account or client stands out, instead of keeping a single sample message.
+#   551  SMB session authentication failure      1006 share denied access (share permissions)
+#   1016 durable/resilient handle reopen failed  1020 file system answered slowly
+function Get-SmbEventBreakdown([string]$LogName, [int[]]$Ids) {
+    $ev = @(Get-WinEvent -FilterHashtable @{ LogName = $LogName; Id = $Ids; StartTime = $since } -MaxEvents $maxEventsPerLog -ErrorAction SilentlyContinue)
+    $capped = $ev.Count -ge $maxEventsPerLog
+    $parsed = foreach ($e in $ev) {
+        $data = @{}
+        try {
+            $x = [xml]$e.ToXml()
+            foreach ($d in @($x.Event.EventData.Data)) { if ($d.Name) { $data[$d.Name] = [string]$d.'#text' } }
+        } catch { }
+        $msg = [string]$e.Message
+        $pick = {
+            param([string[]]$Keys, [string]$Label)
+            foreach ($k in $Keys) { if ($data[$k]) { return $data[$k] } }
+            if ($msg -match ($Label + ':[ \t]*([^\r\n]*)')) { return $Matches[1].Trim() }
+            return ''
+        }
+        [pscustomobject]@{
+            EventId = $e.Id
+            Time    = $e.TimeCreated
+            User    = & $pick @('UserName', 'User') 'User Name'
+            Share   = & $pick @('ShareName', 'Share') 'Share Name'
+            Client  = & $pick @('ClientName', 'ClientAddress') 'Client Name'
+        }
+    }
+    @($parsed) | Group-Object EventId, User, Share, Client | ForEach-Object {
+        $g = @($_.Group | Sort-Object Time)
+        [pscustomobject]@{
+            Log       = $LogName
+            EventId   = $g[0].EventId
+            User      = $g[0].User
+            Share     = $g[0].Share
+            Client    = $g[0].Client
+            Count     = $_.Count
+            FirstSeen = $g[0].Time
+            LastSeen  = $g[-1].Time
+            LogCapped = $capped
         }
     }
 }
@@ -531,6 +782,36 @@ foreach ($log in 'Microsoft-Windows-SMBServer/Operational', 'Microsoft-Windows-S
 }
 $eventSummary = @($eventSummary | Where-Object { $_ } | Sort-Object Count -Descending)
 $eventSummary | Export-Csv (Join-Path $OutDir '10_EventSummary.csv') -NoTypeInformation -Encoding UTF8
+
+foreach ($l in ($cappedLogs | Select-Object -Unique)) {
+    Add-Finding 'INFO' 'Events' "Log $l returned the maximum $maxEventsPerLog events for the last $EventHours h, so its FirstSeen times are the oldest event read, not when the events started."
+}
+
+# Events that only began partway through the window often mark the change that caused the problem.
+foreach ($e in $eventSummary) {
+    if (-not $e.LogCapped -and $e.Count -ge 50 -and ([datetime]$e.FirstSeen) -gt $since.AddHours(2)) {
+        Add-Finding 'INFO' 'Events: onset' "$($e.Provider) $($e.EventId) ($($e.Log)) began at $(([datetime]$e.FirstSeen).ToString('yyyy-MM-dd HH:mm')) and has occurred $($e.Count) times since. Check what changed at that time."
+    }
+}
+
+$smbBreakdown = @()
+$smbBreakdown += Get-SmbEventBreakdown 'Microsoft-Windows-SMBServer/Security' @(551, 1006)
+$smbBreakdown += Get-SmbEventBreakdown 'Microsoft-Windows-SMBServer/Operational' @(1016, 1020)
+$smbBreakdown = @($smbBreakdown | Where-Object { $_ } | Sort-Object Count -Descending)
+if ($smbBreakdown.Count -gt 0) {
+    $smbBreakdown | Export-Csv (Join-Path $OutDir '10_SmbEventBreakdown.csv') -NoTypeInformation -Encoding UTF8
+}
+$smbEventNames = @{ 551 = 'SMB logon failure'; 1006 = 'share access denied'; 1016 = 'handle reopen failed'; 1020 = 'slow file system under SMB' }
+foreach ($grp in ($smbBreakdown | Group-Object EventId)) {
+    $total = ($grp.Group | Measure-Object Count -Sum).Sum
+    $top   = @($grp.Group | Sort-Object Count -Descending | Select-Object -First 3 | ForEach-Object {
+        $who = @($_.User, $_.Share, $_.Client | Where-Object { $_ }) -join ' / '
+        if (-not $who) { $who = '(no user, share or client recorded)' }
+        "$who x$($_.Count) (from $(([datetime]$_.FirstSeen).ToString('MM-dd HH:mm')))"
+    }) -join '; '
+    $sev = $(if ((@(551, 1006) -contains [int]$grp.Name) -and $total -ge 100) { 'WARN' } else { 'INFO' })
+    Add-Finding $sev 'Events: SMB detail' "Event $($grp.Name) ($($smbEventNames[[int]$grp.Name])) x$total in $($grp.Count) user/share/client combinations. Top: $top. See 10_SmbEventBreakdown.csv."
+}
 
 foreach ($e in $eventSummary) {
     $tag = "$($e.Provider) $($e.EventId) x$($e.Count) (last $($e.LastSeen))"
@@ -581,10 +862,15 @@ $summaryPath = Join-Path $OutDir 'Summary.txt'
     foreach ($p in '\processor(_total)\% processor time', '\memory\available mbytes', '\tcpv4\segments retransmitted/sec') {
         Get-Stat $p | ForEach-Object { "{0,-55} {1,10} / {2,-10}" -f $_.Counter, $_.Avg, $_.Max }
     }
-    @(Get-Stat '\physicaldisk(*)\avg. disk sec/*') + @(Get-Stat '\smb server shares(*)\avg. sec/data request') |
+    @(Get-Stat '\physicaldisk(*)\avg. disk sec/*') |
         Where-Object { $_.Instance -ne '_total' } |
         ForEach-Object { "{0,-55} {1,10} ms / {2,-10} ms" -f "$($_.Counter) [$($_.Instance)]", [math]::Round($_.Avg*1000,1), [math]::Round($_.Max*1000,1) }
     ''
+    'SMB SHARE LATENCY (ms; shares with activity; reads and writes separately)'
+    '-----------------------------------------------------------------'
+    $shareLatency | Where-Object { $_.RequestMaxMs -gt 0 -or $_.DataKBps -gt 0 } | Sort-Object RequestAvgMs -Descending |
+        Select-Object Share, ReadAvgMs, ReadMaxMs, ReadSamplesOver1s, WriteAvgMs, WriteMaxMs, PendingAvg, DataKBps |
+        Format-Table -AutoSize | Out-String -Width 200
     'TOP PROCESSES BY CPU DURING SAMPLING (% of whole server)'
     '-----------------------------------------------------------------'
     $topCpu | Select-Object -First 10 | Format-Table -AutoSize | Out-String -Width 200
@@ -595,6 +881,8 @@ $summaryPath = Join-Path $OutDir 'Summary.txt'
     '-----------------------------------------------------------------'
     '- High SMB share latency AND high disk latency    -> storage (array, datastore, VM host, failing disk, VSS/dedup/backup load).'
     '- High SMB share latency, disk latency fine       -> filter drivers (AV/backup/DLP), CPU, signing/encryption, or SMB Event 1020.'
+    '- Slow SMB reads, fast SMB writes, fast disk      -> on-access scanning on the read path, or slow/lossy links back to the clients.'
+    '                                                     Compare a local-subnet client with a remote one, and run with -FilterTrace.'
     '- Both latencies fine but users still slow        -> network path or the clients (retransmits, NIC errors, link speed, VPN/ZPA/SD-WAN path), or DNS/auth.'
     '- Run it again during a "good" period to get a baseline to compare against.'
 } | Out-File -FilePath $summaryPath -Encoding UTF8 -Width 300

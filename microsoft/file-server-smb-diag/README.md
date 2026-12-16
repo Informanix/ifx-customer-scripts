@@ -13,8 +13,8 @@ to Informanix automatically.
 - Windows Server 2022 file server. It also works on Server 2016, 2019 and 2025;
   counters or cmdlets that are missing on an older version are skipped.
 - **Windows PowerShell 5.1**, run **as Administrator** on the file server itself.
-- About 5 minutes. Run it **while users are seeing the slowness**: the counters
-  describe the server only during the sampling window.
+- About 5 minutes (about 7 with `-FilterTrace`). Run it **while users are seeing
+  the slowness**: the counters describe the server only during the sampling window.
 - The script writes to `C:\Temp` by default and needs a little free space there
   (usually under 50 MB).
 
@@ -35,6 +35,8 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 | `-EventHours 168` | How far back to read the event logs (default 72) |
 | `-ChangeDays 30` | How far back to look for updates and newly installed software (default 30) |
 | `-OutputRoot D:\Diag` | Folder for the results (default `C:\Temp`) |
+| `-FilterTrace` | Also record a short Windows Performance Recorder trace of file-system filter driver delays (off by default, see below) |
+| `-FilterTraceSeconds 90` | How long to record that trace (default 60) |
 
 If you can, run it a second time when the server is behaving normally. The
 difference between the two runs is often the quickest way to the cause.
@@ -43,16 +45,17 @@ difference between the two runs is often the quickest way to the cause.
 
 | Area | Data |
 | --- | --- |
-| Performance counters | CPU (total, kernel, DPC/interrupt, clock throttling), processor queue, memory and paging, pool memory, per-disk latency, queue and idle time, NIC throughput, errors and discards, TCP retransmissions, per-share SMB latency and pending requests, SMB server resource shortages, per-process CPU and I/O |
+| Performance counters | CPU (total, kernel, DPC/interrupt, clock throttling), processor queue, memory and paging, pool memory, per-disk latency, queue and idle time, NIC throughput, errors and discards (growth during sampling), TCP retransmissions, per-share SMB read and write latency, slow-read samples and pending requests, SMB server resource shortages, per-process CPU and I/O |
 | Platform | Hardware or hypervisor, CPU and memory, uptime, power plan, pending reboot |
 | Recent changes | Updates and software installed in the last 30 days |
 | Storage | Volume health and free space, physical disk health and reliability counters, shadow copy storage, running deduplication jobs |
-| Filter drivers and agents | File-system filter drivers (AV, backup, DLP, auditing), Microsoft Defender scan state, running backup, security and auditing agents |
-| Network | Adapter link speed, duplex, driver versions, error and discard counts, advanced properties, RSS, offload, TCP settings, NIC teaming |
+| Filter drivers and agents | File-system filter drivers with their vendor, driver version and file date; Microsoft Defender scan state; running backup, security and auditing agent services with version and when each last started |
+| Network | Adapter link speed, duplex, driver versions, error and discard counts, advanced properties, RSS (flagged when disabled), offload, TCP settings, NIC teaming |
 | SMB | Server configuration (signing, encryption, SMB1), shares (encryption, caching, access-based enumeration), sessions and dialects, open files by client and by path, multichannel |
 | Domain, DNS, time | Domain secure channel, DNS lookup time for the domain, domain controller located, time sync status |
 | What is running | Running scheduled tasks, running services, processes by memory |
-| Event logs | System, Application, SMBServer (Operational, Connectivity, Security), StorPort and NTFS operational logs, grouped by source and event ID |
+| Event logs | System, Application, SMBServer (Operational, Connectivity, Security), StorPort and NTFS operational logs, grouped by source and event ID, with events that began partway through the window flagged. SMB logon failures (551), share access denials (1006), handle reopen failures (1016) and slow file system events (1020) broken down by user, share and client |
+| Filter trace (optional) | With `-FilterTrace`, a Windows Performance Recorder minifilter trace showing how long each filter driver adds to file operations |
 
 ## How to read the results
 
@@ -71,11 +74,44 @@ The most useful comparison is SMB share latency against disk latency:
 | --- | --- | --- |
 | High | High | Storage: the array, the VM host and datastore, a failing disk, or backup, shadow copy or dedup load |
 | High | Normal | Between SMB and the disk: AV, backup or DLP filter drivers, CPU, SMB signing or encryption. SMBServer event 1020 points here too |
+| High for reads only, writes fast | Normal | On-access scanning on the read path, or slow or lossy links back to the clients. The summary flags this pattern. Time the same file copy from a client on the server's subnet and from a remote site, and run again with `-FilterTrace` |
 | Normal | Normal | The network path or the clients: retransmissions, NIC errors, link speed, VPN or SD-WAN path, DNS or authentication |
 
 If the server is a virtual machine and everything inside it looks normal, check
 the host as well: datastore latency, CPU ready time, memory ballooning and old
 snapshots.
+
+A few counters need care:
+
+- **NIC errors and discards** are running totals since the adapter came up. The
+  script flags them only when they grow during the sampling window.
+- **Pending requests** on a share include change notifications held open by every
+  Explorer window browsing it, so a busy share always shows some. Judge by latency.
+- **Event counts** are read up to 50,000 events per log. If a log reaches that
+  limit, its `FirstSeen` times are only the oldest event read, and the summary says
+  so.
+
+## Filter driver trace (-FilterTrace)
+
+Antivirus, backup and DLP products put a filter driver in front of every file
+operation. When SMB is slow but the disks are fast, this trace shows how much
+time each filter driver adds.
+
+```powershell
+.\Collect-FileServerDiag.ps1 -FilterTrace
+```
+
+After the counter sampling, the script records a Windows Performance Recorder
+(`wpr -start minifilter -filemode`) trace for 60 seconds and saves it as
+`12_MinifilterTrace.etl`. It does nothing if `wpr.exe` is missing or another WPR
+trace is already running, and it cancels the trace if the script is interrupted.
+
+- The trace adds a little load while it runs, and the file can reach a few
+  hundred MB on a busy server.
+- The .etl contains the names of files opened during the trace.
+- To read it, open it in Windows Performance Analyzer (part of the Windows ADK,
+  installed on a workstation, not the server) and go to **Storage > Mini-Filter
+  Delays**, grouped by filter name.
 
 ## Output and what to send back
 
@@ -87,7 +123,11 @@ of the same name next to it.
 | `Summary.txt` | Flagged findings, key counters, top processes |
 | `Findings.csv` | Every finding with severity and area |
 | `01_` to `10_` files | Raw data for each area (system, changes, storage, filter drivers, network, SMB, domain, running processes, events) |
+| `05_FilterDriverVendors.csv`, `05_SecurityAgents.csv` | Filter drivers with vendor, version and file date; agent services with version and start time |
+| `10_SmbEventBreakdown.csv` | SMB events 551, 1006, 1016 and 1020 by user, share and client |
 | `11_Counter*.csv`, `11_TopProcesses*.csv` | Counter summary, raw samples and top processes |
+| `11_SmbShareLatency.csv` | Per-share read and write latency, slow-read samples, pending requests and throughput |
+| `12_MinifilterTrace.etl` | Only with `-FilterTrace`: the minifilter trace |
 | `00_Transcript.txt` | Console output of the run |
 
 The output contains server, user and client computer names, share paths, file
@@ -98,8 +138,10 @@ public repository.
 ## Validation
 
 Written for and reviewed against Windows Server 2022 and Windows PowerShell 5.1.
-It has not yet been run live, and its syntax has not been checked with a
-PowerShell parser. If it stops with an error, send the console output and
+The earlier version has been run on a Windows Server 2016 file server. This
+version parses cleanly with the PowerShell 7.4 parser, and its counter logic was
+checked against the counter data from that run, but it has not yet been run live
+as a whole. If it stops with an error, send the console output and
 `00_Transcript.txt` to your Informanix contact.
 
 MIT. See the repository [LICENSE](../../LICENSE).
