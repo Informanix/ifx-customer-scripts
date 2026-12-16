@@ -44,10 +44,10 @@
     (a parent folder change being pushed down to everything below it looks like this).
 
 .EXAMPLE
-    .\Get-PermissionChangeHistory.ps1 -Path 'D:\Shares\Finance' -Start '2026-12-15 06:00' -End '2026-12-15 18:00'
+    .\Get-PermissionChangeHistory.ps1 -Path 'D:\Shares\Finance' -Start '2026-03-02 08:00' -End '2026-03-02 17:00'
 
 .EXAMPLE
-    .\Get-PermissionChangeHistory.ps1 -Path 'D:\Shares\Finance','D:\Shares\Home' -Start '2026-12-14' -Depth 1 -Include4663
+    .\Get-PermissionChangeHistory.ps1 -Path 'D:\Shares\Finance','D:\Shares\Home' -Start '2026-03-01' -Depth 1 -Include4663
 #>
 #Requires -RunAsAdministrator
 [CmdletBinding()]
