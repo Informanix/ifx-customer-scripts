@@ -25,6 +25,9 @@
 .PARAMETER ChangeDays
     How far back to look for updates and newly installed software. Default 30 days.
 
+.PARAMETER NoLaunch
+    Do not open the HTML report when finished (for RMM or other unattended runs).
+
 .EXAMPLE
     .\Collect-FileServerDiag.ps1
 .EXAMPLE
@@ -37,7 +40,8 @@ param(
     [int]$SampleInterval = 2,
     [int]$EventHours     = 72,
     [int]$ChangeDays     = 30,
-    [string]$OutputRoot  = 'C:\Temp'
+    [string]$OutputRoot  = 'C:\Temp',
+    [switch]$NoLaunch
 )
 
 $ErrorActionPreference = 'Continue'
@@ -599,6 +603,196 @@ $summaryPath = Join-Path $OutDir 'Summary.txt'
     '- Run it again during a "good" period to get a baseline to compare against.'
 } | Out-File -FilePath $summaryPath -Encoding UTF8 -Width 300
 
+# ================================================================ 11. HTML report
+Write-Step 'Writing HTML report'
+$inv = [System.Globalization.CultureInfo]::InvariantCulture
+
+function ConvertTo-HtmlText($Value) { [System.Net.WebUtility]::HtmlEncode([string]$Value) }
+
+function New-HtmlTable($Objects, [string[]]$Columns, [string]$Empty = 'None.') {
+    $list = @($Objects | Where-Object { $_ -ne $null })
+    if ($list.Count -eq 0) { return "<p class='muted'>$(ConvertTo-HtmlText $Empty)</p>" }
+    if (-not $Columns) { $Columns = @($list[0].PSObject.Properties.Name) }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('<table><thead><tr>')
+    foreach ($c in $Columns) { [void]$sb.Append('<th>' + (ConvertTo-HtmlText $c) + '</th>') }
+    [void]$sb.Append('</tr></thead><tbody>')
+    foreach ($o in $list) {
+        $cls = ''
+        if ($o.PSObject.Properties['Severity'] -and $o.Severity) { $cls = " class='sev-" + ([string]$o.Severity).ToLower() + "'" }
+        [void]$sb.Append("<tr$cls>")
+        foreach ($c in $Columns) { [void]$sb.Append('<td>' + (ConvertTo-HtmlText $o.$c) + '</td>') }
+        [void]$sb.Append('</tr>')
+    }
+    [void]$sb.Append('</tbody></table>')
+    $sb.ToString()
+}
+
+function New-Sparklines([string]$Pattern, [double]$Multiplier, [string]$Unit, [string[]]$ExcludeInstances = @('_total'), [int]$MaxSeries = 8) {
+    $groups = @($rows | Where-Object { $_.Counter -like $Pattern -and $ExcludeInstances -notcontains $_.Instance } | Group-Object Counter)
+    $groups = @($groups | Sort-Object { ($_.Group | Measure-Object Value -Maximum).Maximum } -Descending | Select-Object -First $MaxSeries)
+    if ($groups.Count -eq 0) { return "<p class='muted'>No samples.</p>" }
+    $w = 600; $h = 60
+    $parts = foreach ($g in $groups) {
+        $vals = @($g.Group | ForEach-Object { [double]$_.Value * $Multiplier })
+        if ($vals.Count -lt 2) { continue }
+        $m = $vals | Measure-Object -Average -Maximum
+        $scaleMax = [math]::Max([double]$m.Maximum, 0.000001)
+        $pts = for ($i = 0; $i -lt $vals.Count; $i++) {
+            [string]::Format($inv, '{0:0.#},{1:0.#}', ($i * $w / ($vals.Count - 1)), ($h - 2 - ($vals[$i] / $scaleMax) * ($h - 4)))
+        }
+        $label = "$($g.Group[0].Instance) - $(($g.Name -split '\\')[-1])"
+        $nums  = 'avg ' + [math]::Round($m.Average, 2) + ' / max ' + [math]::Round($m.Maximum, 2) + " $Unit"
+        "<div class='spark'><div class='spark-label'>" + (ConvertTo-HtmlText $label) + " <span class='muted'>" + (ConvertTo-HtmlText $nums) + "</span></div>" +
+        "<svg viewBox='0 0 $w $h' preserveAspectRatio='none'><polyline points='" + ($pts -join ' ') + "' /></svg></div>"
+    }
+    $parts -join "`n"
+}
+
+function Get-LatencySeverity([double]$AvgMs) { if ($AvgMs -ge 50) { 'HIGH' } elseif ($AvgMs -ge 20) { 'WARN' } else { 'OK' } }
+
+$latencyRows = @(@(Get-Stat '\physicaldisk(*)\avg. disk sec/*') + @(Get-Stat '\smb server shares(*)\avg. sec/*') |
+    Where-Object { -not ($_.Counter -like '\physicaldisk(*' -and $_.Instance -eq '_total') } |
+    ForEach-Object {
+        $avgMs = [math]::Round($_.Avg * 1000, 1)
+        [pscustomobject]@{
+            Severity = Get-LatencySeverity $avgMs
+            Layer    = if ($_.Counter -like '\smb*') { 'SMB share' } else { 'Physical disk' }
+            Object   = $_.Instance
+            Metric   = ($_.Counter -split '\\')[-1]
+            'Avg ms' = $avgMs
+            'Max ms' = [math]::Round($_.Max * 1000, 1)
+        }
+    } | Sort-Object Layer, Object, Metric)
+
+function Get-StatValue([string]$Pattern, [string]$Field) { $s = Get-Stat $Pattern | Select-Object -First 1; if ($s) { $s.$Field } }
+$retransPct = $null
+if ($sent -and $retr -and $sent.Avg -gt 0) { $retransPct = [math]::Round(100 * $retr.Avg / $sent.Avg, 2) }
+$resourceRows = @(
+    [pscustomobject]@{ Metric = 'CPU %';                       Average = Get-StatValue '\processor(_total)\% processor time' 'Avg'; Peak = Get-StatValue '\processor(_total)\% processor time' 'Max' }
+    [pscustomobject]@{ Metric = 'Kernel (privileged) CPU %';   Average = Get-StatValue '\processor(_total)\% privileged time' 'Avg'; Peak = Get-StatValue '\processor(_total)\% privileged time' 'Max' }
+    [pscustomobject]@{ Metric = 'DPC CPU %';                   Average = Get-StatValue '\processor(_total)\% dpc time' 'Avg'; Peak = Get-StatValue '\processor(_total)\% dpc time' 'Max' }
+    [pscustomobject]@{ Metric = 'CPU speed % of rated';        Average = Get-StatValue '\processor information(_total)\% processor performance' 'Avg'; Peak = Get-StatValue '\processor information(_total)\% processor performance' 'Max' }
+    [pscustomobject]@{ Metric = 'Processor queue length';      Average = Get-StatValue '\system\processor queue length' 'Avg'; Peak = Get-StatValue '\system\processor queue length' 'Max' }
+    [pscustomobject]@{ Metric = "Available memory MB (of $totalMemMB)"; Average = Get-StatValue '\memory\available mbytes' 'Avg'; Peak = ('min ' + (Get-StatValue '\memory\available mbytes' 'Min')) }
+    [pscustomobject]@{ Metric = 'Committed memory %';          Average = Get-StatValue '\memory\% committed bytes in use' 'Avg'; Peak = Get-StatValue '\memory\% committed bytes in use' 'Max' }
+    [pscustomobject]@{ Metric = 'Hard page faults/s';          Average = Get-StatValue '\memory\pages input/sec' 'Avg'; Peak = Get-StatValue '\memory\pages input/sec' 'Max' }
+    [pscustomobject]@{ Metric = 'TCP retransmissions % of sent'; Average = $retransPct; Peak = '' }
+)
+
+$sevCount = @{}
+foreach ($k in 'HIGH', 'WARN', 'INFO') { $sevCount[$k] = @($sorted | Where-Object { $_.Severity -eq $k }).Count }
+
+$smbCfgRows = @(
+    'EnableSMB1Protocol', 'EnableSMB2Protocol', 'RequireSecuritySignature', 'EnableSecuritySignature', 'EncryptData',
+    'RejectUnencryptedAccess', 'EnableMultiChannel', 'MaxChannelPerSession', 'AsynchronousCredits', 'MaxThreadsPerQueue',
+    'Smb2CreditsMax', 'AutoDisconnectTimeout', 'EnableLeasing', 'EnableOplocks' |
+    ForEach-Object { if ($smbCfg.PSObject.Properties[$_]) { [pscustomobject]@{ Setting = $_; Value = $smbCfg.$_ } } })
+
+$openByClient = @($openFiles | Group-Object ClientComputerName | Sort-Object Count -Descending | Select-Object -First 15 @{n='Client';e={$_.Name}}, Count)
+$eventTop     = @($eventSummary | Select-Object -First 40 Log, Provider, EventId, Level, Count, FirstSeen, LastSeen, SampleMessage)
+$fileList     = @(Get-ChildItem $OutDir -File | Sort-Object Name | Select-Object Name, @{n='KB';e={[math]::Round($_.Length/1KB,1)}})
+$nicRows      = @($nics | Select-Object Name, InterfaceDescription, Status, LinkSpeed, FullDuplex, MtuSize, DriverVersion, DriverDate)
+$nicStatRows  = @($nstats | Select-Object Name, ReceivedPacketErrors, OutboundPacketErrors, ReceivedDiscardedPackets, OutboundDiscardedPackets)
+
+$htmlPath = Join-Path $OutDir 'Report.html'
+$html = @"
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>File server diagnostics - $(ConvertTo-HtmlText $env:COMPUTERNAME)</title>
+<style>
+ body { font-family: Segoe UI, Arial, sans-serif; margin: 0; background: #f4f5f7; color: #1f2328; font-size: 14px; }
+ .wrap { max-width: 1200px; margin: 0 auto; padding: 24px; }
+ h1 { font-size: 22px; margin: 0 0 4px; } h2 { font-size: 17px; margin: 28px 0 8px; border-bottom: 2px solid #d0d7de; padding-bottom: 4px; }
+ .card { background: #fff; border: 1px solid #d0d7de; border-radius: 6px; padding: 14px 16px; margin-bottom: 12px; }
+ .meta td { padding: 2px 16px 2px 0; border: none; } .muted { color: #656d76; }
+ .badges span { display: inline-block; padding: 6px 14px; border-radius: 14px; margin-right: 8px; font-weight: 600; }
+ .b-high { background: #ffebe9; color: #a40e26; } .b-warn { background: #fff8c5; color: #7d4e00; } .b-info { background: #ddf4ff; color: #0550ae; }
+ table { border-collapse: collapse; width: 100%; background: #fff; margin-bottom: 8px; }
+ th, td { border: 1px solid #d0d7de; padding: 5px 8px; text-align: left; vertical-align: top; }
+ th { background: #f6f8fa; } td { word-break: break-word; }
+ tr.sev-high td:first-child { background: #ffebe9; color: #a40e26; font-weight: 600; }
+ tr.sev-warn td:first-child { background: #fff8c5; color: #7d4e00; font-weight: 600; }
+ tr.sev-info td:first-child { background: #ddf4ff; color: #0550ae; }
+ tr.sev-ok td:first-child { color: #1a7f37; }
+ .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; } @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+ .spark { margin-bottom: 8px; } .spark-label { font-size: 12px; margin-bottom: 2px; }
+ .spark svg { width: 100%; height: 50px; background: #f6f8fa; border: 1px solid #e1e4e8; }
+ .spark polyline { fill: none; stroke: #0969da; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+ .foot { font-size: 12px; color: #656d76; margin-top: 24px; }
+</style></head><body><div class="wrap">
+
+<h1>File server diagnostics: $(ConvertTo-HtmlText $env:COMPUTERNAME)</h1>
+<div class="card"><table class="meta">
+<tr><td class="muted">Platform</td><td>$(ConvertTo-HtmlText "$($cs.Manufacturer) $($cs.Model)")</td><td class="muted">OS</td><td>$(ConvertTo-HtmlText "$($os.Caption) build $($os.BuildNumber)")</td></tr>
+<tr><td class="muted">CPU / RAM</td><td>$cores logical CPUs, $([math]::Round($totalMemMB/1024,1)) GB</td><td class="muted">Uptime</td><td>$([math]::Round($uptime.TotalDays,1)) days (booted $(ConvertTo-HtmlText $os.LastBootUpTime))</td></tr>
+<tr><td class="muted">Collected</td><td>$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')</td><td class="muted">Window</td><td>Counters sampled $SampleSeconds s; events from the last $EventHours h; changes from the last $ChangeDays days</td></tr>
+</table></div>
+
+<div class="badges"><span class="b-high">$($sevCount['HIGH']) high</span><span class="b-warn">$($sevCount['WARN']) warn</span><span class="b-info">$($sevCount['INFO']) info</span></div>
+
+<h2>Findings</h2>
+$(New-HtmlTable $sorted @('Severity', 'Area', 'Finding') 'Nothing flagged.')
+
+<h2>How to read this</h2>
+<div class="card">
+$(New-HtmlTable @(
+    [pscustomobject]@{ 'SMB share latency' = 'High';   'Disk latency' = 'High';   'Look at' = 'Storage: the array, VM host and datastore, a failing disk, or backup, shadow copy or dedup load' }
+    [pscustomobject]@{ 'SMB share latency' = 'High';   'Disk latency' = 'Normal'; 'Look at' = 'Between SMB and the disk: AV, backup or DLP filter drivers, CPU, SMB signing or encryption (SMBServer event 1020 points here)' }
+    [pscustomobject]@{ 'SMB share latency' = 'Normal'; 'Disk latency' = 'Normal'; 'Look at' = 'Network path or clients: retransmissions, NIC errors, link speed, VPN or SD-WAN path, DNS or authentication' }
+))
+<p class="muted">Latency: under 20 ms is normal for a file server, 20-50 ms is slow, over 50 ms users will notice. Run the script again during a normal period for a baseline.</p>
+</div>
+
+<h2>Latency: disks and SMB shares</h2>
+$(New-HtmlTable $latencyRows @('Severity', 'Layer', 'Object', 'Metric', 'Avg ms', 'Max ms') 'No disk or SMB latency counters were sampled.')
+
+<div class="grid">
+<div class="card"><b>Disk latency over time (ms)</b>$(New-Sparklines '\physicaldisk(*)\avg. disk sec/*' 1000 'ms')</div>
+<div class="card"><b>SMB share latency over time (ms)</b>$(New-Sparklines '\smb server shares(*)\avg. sec/data request' 1000 'ms')</div>
+<div class="card"><b>CPU % over time</b>$(New-Sparklines '\processor(_total)\% processor time' 1 '%' @())</div>
+<div class="card"><b>Network throughput over time (Mbps)</b>$(New-Sparklines '\network interface(*)\bytes total/sec' (8 / 1000000) 'Mbps' @() 4)</div>
+</div>
+
+<h2>CPU, memory and network</h2>
+$(New-HtmlTable $resourceRows @('Metric', 'Average', 'Peak'))
+
+<div class="grid">
+<div><h2>Top processes by CPU (% of server)</h2>$(New-HtmlTable $topCpu $null 'No process samples.')</div>
+<div><h2>Top processes by I/O</h2>$(New-HtmlTable $topIo $null 'No process samples.')</div>
+</div>
+
+<h2>Volumes</h2>
+$(New-HtmlTable $vols $null 'No volumes read.')
+
+<h2>Network adapters</h2>
+$(New-HtmlTable $nicRows $null 'No adapters read.')
+<p class="muted">Error and discard counts since the link came up:</p>
+$(New-HtmlTable $nicStatRows $null 'No adapter statistics read.')
+
+<h2>SMB server</h2>
+<div class="grid">
+<div>$(New-HtmlTable $smbCfgRows @('Setting', 'Value'))</div>
+<div>
+<p>$($sessions.Count) sessions, $($openFiles.Count) open files, $($tcp445.Count) TCP 445 connections from $($clients445.Count) addresses.</p>
+<b>Clients with the most open files</b>
+$(New-HtmlTable $openByClient @('Client', 'Count') 'No open files.')
+</div>
+</div>
+$(New-HtmlTable $shares @('Name', 'Path', 'EncryptData', 'CachingMode', 'FolderEnumerationMode', 'ContinuouslyAvailable', 'CurrentUsers') 'No shares read.')
+
+<h2>Event log summary (last $EventHours h, top 40 by count)</h2>
+$(New-HtmlTable $eventTop $null 'No warnings or errors in the selected logs.')
+
+<h2>Files in this collection</h2>
+$(New-HtmlTable $fileList @('Name', 'KB'))
+
+<div class="foot">Generated by Collect-FileServerDiag.ps1 (Informanix). The script only reads data and changed nothing on this server.
+This report contains server, user and client computer names, share paths and event log text: share it only through a secure channel.</div>
+</div></body></html>
+"@
+$html | Out-File -FilePath $htmlPath -Encoding UTF8
+
 Stop-Transcript | Out-Null
 $zip = "$OutDir.zip"
 Compress-Archive -Path (Join-Path $OutDir '*') -DestinationPath $zip -Force
@@ -608,7 +802,14 @@ Get-Content $summaryPath | Select-Object -First 40
 Write-Host ''
 Write-Host 'Done.' -ForegroundColor Green
 Write-Host "Summary: $summaryPath"
+Write-Host "Report:  $htmlPath"
 Write-Host "Zip:     $zip"
 Write-Host ''
 Write-Host "Please send $zip to your Informanix contact through your agreed secure channel." -ForegroundColor Yellow
 Write-Host 'It contains server, user and client computer names, share paths and event log text from this server.' -ForegroundColor Gray
+
+if (-not $NoLaunch -and [Environment]::UserInteractive) {
+    # Open through Explorer so the browser runs as the signed-in user, not as Administrator.
+    try { Start-Process -FilePath "$env:SystemRoot\explorer.exe" -ArgumentList ('"{0}"' -f $htmlPath) -ErrorAction Stop }
+    catch { Write-Host "Could not open the report automatically. Copy $htmlPath to a workstation to view it." -ForegroundColor Yellow }
+}
