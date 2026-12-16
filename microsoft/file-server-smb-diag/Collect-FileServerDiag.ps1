@@ -11,8 +11,11 @@
       - SMB server config, shares, sessions, open files, multichannel
       - File-system filter drivers mapped to their vendor, driver versions and dates,
         security/backup agent services with versions and start times, Defender status
-      - Event log summary (System, Application, SMBServer, StorPort, NTFS), plus SMB
-        access-denied, logon-failure and reopen-failure events broken down by user, share and client
+      - Critical, error and warning events from System, Application and the SMB server/client,
+        storage, NTFS, VSS, DFS, Defender, backup, Task Scheduler, Group Policy and time logs:
+        grouped summary, hour-by-hour timeline, raw CSV and .evtx export
+      - SMB access-denied, logon-failure and reopen-failure events broken down by user, share and client
+      - Security log summary: failed logons, lockouts and log clearing, by account and source
       - File Server Resource Manager: classification rules, file management jobs, quotas,
         file screens, and SRMSVC warnings/errors mapped to drive letters
       - Recent changes: hotfixes, newly installed software, reboot state
@@ -41,6 +44,10 @@
 .PARAMETER FilterTraceSeconds
     How long to record the -FilterTrace trace. Default 60 seconds.
 
+.PARAMETER NoEventExport
+    Skip the raw event export (10_EventsRaw.csv and the 10_Evtx folder) to keep the zip small.
+    The grouped event summary, breakdowns and timeline are still written.
+
 .EXAMPLE
     .\Collect-FileServerDiag.ps1
 .EXAMPLE
@@ -57,7 +64,8 @@ param(
     [int]$ChangeDays         = 30,
     [string]$OutputRoot      = 'C:\Temp',
     [switch]$FilterTrace,
-    [int]$FilterTraceSeconds = 60
+    [int]$FilterTraceSeconds = 60,
+    [switch]$NoEventExport
 )
 
 $ErrorActionPreference = 'Continue'
@@ -705,7 +713,14 @@ Save-Text '09_ProcessesByMemory.txt' {
 Write-Step "Event logs (last $EventHours hours)"
 $maxEventsPerLog = 50000
 $cappedLogs = New-Object System.Collections.Generic.List[string]
+$allEvents  = New-Object System.Collections.Generic.List[object]   # every event read, for the raw export and timeline
+$logsRead   = New-Object System.Collections.Generic.List[object]
 function Get-EventSummary([string]$LogName, [int[]]$Levels) {
+    $info = Get-WinEvent -ListLog $LogName -ErrorAction SilentlyContinue
+    if (-not $info) {
+        $logsRead.Add([pscustomobject]@{ Log = $LogName; Exists = $false; Enabled = $null; Levels = ($Levels -join ','); EventsRead = 0; Capped = $false; RecordCount = $null; MaxSizeMB = $null })
+        return
+    }
     $filter = @{ LogName = $LogName; StartTime = $since }
     if ($Levels) { $filter.Level = $Levels }
     # Get-WinEvent returns newest first. If the cap is reached, the oldest events in the window are
@@ -713,6 +728,8 @@ function Get-EventSummary([string]$LogName, [int[]]$Levels) {
     $ev = @(Get-WinEvent -FilterHashtable $filter -MaxEvents $maxEventsPerLog -ErrorAction SilentlyContinue)
     $capped = $ev.Count -ge $maxEventsPerLog
     if ($capped) { $cappedLogs.Add($LogName) }
+    $logsRead.Add([pscustomobject]@{ Log = $LogName; Exists = $true; Enabled = $info.IsEnabled; Levels = ($Levels -join ','); EventsRead = $ev.Count; Capped = $capped; RecordCount = $info.RecordCount; MaxSizeMB = [math]::Round($info.MaximumSizeInBytes / 1MB) })
+    foreach ($x in $ev) { $allEvents.Add($x) }
     $ev | Group-Object ProviderName, Id | ForEach-Object {
         $sortedGroup = @($_.Group | Sort-Object TimeCreated)
         $last = $sortedGroup[-1]
@@ -775,15 +792,77 @@ function Get-SmbEventBreakdown([string]$LogName, [int[]]$Ids) {
         }
     }
 }
+# Critical, error and warning events from every log that bears on a slow file server. Logs that
+# do not exist on this server are skipped and listed in 10_EventLogsRead.csv.
+$eventLogs = @(
+    'System', 'Application',
+    # SMB server and client
+    'Microsoft-Windows-SMBServer/Operational', 'Microsoft-Windows-SMBServer/Connectivity', 'Microsoft-Windows-SMBServer/Security',
+    'Microsoft-Windows-SMBServer/Audit', 'Microsoft-Windows-SMBClient/Operational', 'Microsoft-Windows-SMBClient/Connectivity',
+    'Microsoft-Windows-SMBClient/Security',
+    # storage, file system, snapshots
+    'Microsoft-Windows-Storage-Storport/Operational', 'Microsoft-Windows-Storage-ClassPnP/Operational', 'Microsoft-Windows-Ntfs/Operational',
+    'Microsoft-Windows-Kernel-PnP/Configuration', 'Microsoft-Windows-VolumeSnapshot-Driver/Operational',
+    'Microsoft-Windows-Resource-Exhaustion-Detector/Operational',
+    # DFS
+    'DFS Replication', 'Microsoft-Windows-DFSN-Server/Operational', 'Microsoft-Windows-DFSN-Server/Admin',
+    # security software and backup
+    'Microsoft-Windows-Windows Defender/Operational', 'Microsoft-Windows-Backup', 'Veeam Backup', 'Veeam Agent',
+    # scheduled work, policy, time
+    'Microsoft-Windows-TaskScheduler/Operational', 'Microsoft-Windows-GroupPolicy/Operational', 'Microsoft-Windows-Time-Service/Operational'
+)
 $eventSummary = @()
-$eventSummary += Get-EventSummary 'System' @(1, 2, 3)
-$eventSummary += Get-EventSummary 'Application' @(1, 2)
-foreach ($log in 'Microsoft-Windows-SMBServer/Operational', 'Microsoft-Windows-SMBServer/Connectivity', 'Microsoft-Windows-SMBServer/Security',
-                 'Microsoft-Windows-Storage-Storport/Operational', 'Microsoft-Windows-Ntfs/Operational') {
-    $eventSummary += Get-EventSummary $log @(1, 2, 3)
-}
+foreach ($log in $eventLogs) { $eventSummary += Get-EventSummary $log @(1, 2, 3) }
 $eventSummary = @($eventSummary | Where-Object { $_ } | Sort-Object Count -Descending)
 $eventSummary | Export-Csv (Join-Path $OutDir '10_EventSummary.csv') -NoTypeInformation -Encoding UTF8
+$logsRead | Export-Csv (Join-Path $OutDir '10_EventLogsRead.csv') -NoTypeInformation -Encoding UTF8
+foreach ($l in @($logsRead | Where-Object { $_.Exists -and $_.Enabled -eq $false })) {
+    if ($l.Log -match 'SMBServer|SMBClient|Storport|Ntfs') { Add-Finding 'INFO' 'Events' "Event log $($l.Log) exists but is disabled, so it recorded nothing." }
+}
+
+# --- raw export of every event read (CSV for filtering, plus .evtx per log for Event Viewer)
+if (-not $NoEventExport) {
+    $allEvents | Sort-Object TimeCreated | ForEach-Object {
+        $m = ([string]$_.Message) -replace '\s+', ' '
+        [pscustomobject]@{
+            Time     = $_.TimeCreated
+            Log      = $_.LogName
+            Provider = $_.ProviderName
+            EventId  = $_.Id
+            Level    = $_.LevelDisplayName
+            Message  = $(if ($m.Length -gt 2000) { $m.Substring(0, 2000) } else { $m })
+        }
+    } | Export-Csv (Join-Path $OutDir '10_EventsRaw.csv') -NoTypeInformation -Encoding UTF8
+
+    $evtxDir = Join-Path $OutDir '10_Evtx'
+    New-Item -ItemType Directory -Path $evtxDir -Force | Out-Null
+    $windowMs = [int64]$EventHours * 3600000
+    $xpath = "*[System[(Level=1 or Level=2 or Level=3) and TimeCreated[timediff(@SystemTime) <= $windowMs]]]"
+    foreach ($l in @($logsRead | Where-Object { $_.EventsRead -gt 0 })) {
+        $file = Join-Path $evtxDir (($l.Log -replace '[\\/:*?"<>| ]', '_') + '.evtx')
+        wevtutil epl "$($l.Log)" "$file" "/q:$xpath" 2>&1 | Out-Null
+    }
+}
+
+# --- hour-by-hour timeline of critical/error/warning events per source
+$timeline = @($allEvents | Group-Object { $_.TimeCreated.ToString('yyyy-MM-dd HH:00') }, LogName, ProviderName, Id, LevelDisplayName | ForEach-Object {
+    $f = $_.Group[0]
+    [pscustomobject]@{ Hour = $f.TimeCreated.ToString('yyyy-MM-dd HH:00'); Log = $f.LogName; Provider = $f.ProviderName; EventId = $f.Id; Level = $f.LevelDisplayName; Count = $_.Count }
+} | Sort-Object Hour, Log, Provider, EventId)
+$timeline | Export-Csv (Join-Path $OutDir '10_EventTimeline.csv') -NoTypeInformation -Encoding UTF8
+$hourTotals = @($allEvents | Group-Object { $_.TimeCreated.ToString('yyyy-MM-dd HH:00') } | ForEach-Object {
+    [pscustomobject]@{ Hour = $_.Name; Count = $_.Count }
+} | Sort-Object Hour)
+
+# Spikes: an hour where one source logged at least 50 events and at least 5 times its usual hourly count.
+foreach ($src in ($timeline | Group-Object Log, Provider, EventId)) {
+    $counts = @($src.Group | ForEach-Object { $_.Count } | Sort-Object)
+    $median = $counts[[int][math]::Floor(($counts.Count - 1) / 2)]
+    $peak   = $src.Group | Sort-Object Count -Descending | Select-Object -First 1
+    if ($peak.Count -ge 50 -and $counts.Count -ge 3 -and $peak.Count -ge 5 * [math]::Max(1, $median)) {
+        Add-Finding 'INFO' 'Events: spike' "$($peak.Provider) $($peak.EventId) ($($peak.Log)) spiked to $($peak.Count) in the hour from $($peak.Hour) (usual $median per hour with events). See 10_EventTimeline.csv."
+    }
+}
 
 foreach ($l in ($cappedLogs | Select-Object -Unique)) {
     Add-Finding 'INFO' 'Events' "Log $l returned the maximum $maxEventsPerLog events for the last $EventHours h, so its FirstSeen times are the oldest event read, not when the events started."
@@ -838,6 +917,62 @@ foreach ($e in $eventSummary) {
     elseif (($e.Provider -eq 'EventLog' -and $e.EventId -eq 6008) -or ($e.Provider -eq 'Microsoft-Windows-Kernel-Power' -and $e.EventId -eq 41)) {
         Add-Finding 'INFO' 'Events: reboots' "Unexpected shutdown: $tag"
     }
+}
+
+# ================================================================ 9a. Security log summary
+# Only counts and the accounts and sources involved; the Security log itself is not exported.
+#   4625 failed logon   4740 account locked out   4771 Kerberos pre-authentication failed
+#   4776 NTLM credential validation (failures only)   1102 Security log cleared
+Write-Step 'Security log summary'
+$secNames = @{ 4625 = 'failed logon'; 4740 = 'account locked out'; 4771 = 'Kerberos pre-auth failed'; 4776 = 'NTLM validation failed'; 1102 = 'Security log cleared' }
+$secEvents = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4625, 4740, 4771, 4776, 1102; StartTime = $since } -MaxEvents $maxEventsPerLog -ErrorAction SilentlyContinue)
+$secCapped = $secEvents.Count -ge $maxEventsPerLog
+$secParsed = foreach ($e in $secEvents) {
+    $d = @{}
+    try { foreach ($n in @(([xml]$e.ToXml()).Event.EventData.Data)) { if ($n.Name) { $d[$n.Name] = [string]$n.'#text' } } } catch { }
+    $status = "$($d['Status'])"
+    if ($d['SubStatus'] -and $d['SubStatus'] -ne '0x0') { $status = "$status/$($d['SubStatus'])" }
+    if ($e.Id -eq 4776) { $status = "$($d['Status'])"; if ($status -eq '0x0') { continue } }
+    $source = $(switch ($e.Id) {
+        4740    { $d['TargetDomainName'] }                       # caller computer for lockouts
+        4776    { $d['Workstation'] }
+        default { @($d['IpAddress'], $d['WorkstationName']) | Where-Object { $_ -and $_ -ne '-' } | Select-Object -First 1 }
+    })
+    [pscustomobject]@{
+        EventId   = $e.Id
+        Time      = $e.TimeCreated
+        Account   = $(if ($e.Id -eq 1102) { $d['SubjectUserName'] } elseif ($d['TargetDomainName'] -and $e.Id -eq 4625) { "$($d['TargetDomainName'])\$($d['TargetUserName'])" } else { $d['TargetUserName'] })
+        Source    = "$source"
+        LogonType = $d['LogonType']
+        Status    = $status
+    }
+}
+$secSummary = @(@($secParsed) | Group-Object EventId, Account, Source, LogonType, Status | ForEach-Object {
+    $g = @($_.Group | Sort-Object Time)
+    [pscustomobject]@{
+        EventId   = $g[0].EventId
+        Meaning   = $secNames[[int]$g[0].EventId]
+        Account   = $g[0].Account
+        Source    = $g[0].Source
+        LogonType = $g[0].LogonType
+        Status    = $g[0].Status
+        Count     = $_.Count
+        FirstSeen = $g[0].Time
+        LastSeen  = $g[-1].Time
+        LogCapped = $secCapped
+    }
+} | Sort-Object Count -Descending)
+if ($secSummary.Count -gt 0) { $secSummary | Export-Csv (Join-Path $OutDir '10_SecuritySummary.csv') -NoTypeInformation -Encoding UTF8 }
+else { "No failed logons, lockouts or log clearing in the last $EventHours h (or the Security log could not be read)." | Out-File (Join-Path $OutDir '10_SecuritySummary.csv') -Encoding UTF8 }
+foreach ($grp in ($secSummary | Group-Object EventId)) {
+    $id    = [int]$grp.Name
+    $total = ($grp.Group | Measure-Object Count -Sum).Sum
+    $top   = @($grp.Group | Select-Object -First 3 | ForEach-Object {
+        $who = @($_.Account, $_.Source | Where-Object { $_ }) -join ' from '
+        "$who x$($_.Count)$(if ($_.Status) { " ($($_.Status))" })"
+    }) -join '; '
+    $sev = $(if ((@(4740, 1102) -contains $id) -or ((@(4625, 4771, 4776) -contains $id) -and $total -ge 100)) { 'WARN' } else { 'INFO' })
+    Add-Finding $sev 'Events: security' "Security $id ($($secNames[$id])) x$total$(if ($secCapped) { ' (log read capped)' }). Top: $top. See 10_SecuritySummary.csv."
 }
 
 # ================================================================ 9b. File Server Resource Manager
@@ -949,6 +1084,15 @@ $summaryPath = Join-Path $OutDir 'Summary.txt'
     $shareLatency | Where-Object { $_.RequestMaxMs -gt 0 -or $_.DataKBps -gt 0 } | Sort-Object RequestAvgMs -Descending |
         Select-Object Share, ReadAvgMs, ReadMaxMs, ReadSamplesOver1s, WriteAvgMs, WriteMaxMs, PendingAvg, DataKBps |
         Format-Table -AutoSize | Out-String -Width 200
+    "BUSIEST HOURS FOR CRITICAL/ERROR/WARNING EVENTS (last $EventHours h; full detail in 10_EventTimeline.csv)"
+    '-----------------------------------------------------------------'
+    $hourTotals | Sort-Object Count -Descending | Select-Object -First 8 | ForEach-Object {
+        $h = $_.Hour
+        $topSrc = @($timeline | Where-Object { $_.Hour -eq $h } | Sort-Object Count -Descending | Select-Object -First 3 |
+            ForEach-Object { "$($_.Provider) $($_.EventId) x$($_.Count)" }) -join ', '
+        "{0}  {1,6}  {2}" -f $h, $_.Count, $topSrc
+    }
+    ''
     'TOP PROCESSES BY CPU DURING SAMPLING (% of whole server)'
     '-----------------------------------------------------------------'
     $topCpu | Select-Object -First 10 | Format-Table -AutoSize | Out-String -Width 200

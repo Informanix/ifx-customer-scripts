@@ -37,6 +37,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 | `-OutputRoot D:\Diag` | Folder for the results (default `C:\Temp`) |
 | `-FilterTrace` | Also record a short Windows Performance Recorder trace of file-system filter driver delays (off by default, see below) |
 | `-FilterTraceSeconds 90` | How long to record that trace (default 60) |
+| `-NoEventExport` | Skip the raw event export (`10_EventsRaw.csv` and `10_Evtx\`) to keep the zip small |
 
 If you can, run it a second time when the server is behaving normally. The
 difference between the two runs is often the quickest way to the cause.
@@ -55,7 +56,8 @@ difference between the two runs is often the quickest way to the cause.
 | File Server Resource Manager | When FSRM is installed: classification rules, file management jobs (and whether one is running), quotas, auto-quotas and file screens; SRMSVC warnings and errors from the Application log with the affected volume's drive letter |
 | Domain, DNS, time | Domain secure channel, DNS lookup time for the domain, domain controller located, time sync status |
 | What is running | Running scheduled tasks, running services, processes by memory |
-| Event logs | System, Application, SMBServer (Operational, Connectivity, Security), StorPort and NTFS operational logs, grouped by source and event ID, with events that began partway through the window flagged. SMB logon failures (551), share access denials (1006), handle reopen failures (1016) and slow file system events (1020) broken down by user, share and client |
+| Event logs | Critical, error and warning events from System, Application, SMB server and client, StorPort, ClassPnP, NTFS, Kernel-PnP, VSS, resource exhaustion, DFS Replication and Namespace, Microsoft Defender, Windows Server Backup, Veeam, Task Scheduler, Group Policy and time service logs (logs that don't exist are skipped). Grouped by source and event ID, with an hour-by-hour timeline, spikes and events that began partway through the window flagged, and a raw CSV and per-log .evtx export. SMB logon failures (551), share access denials (1006), handle reopen failures (1016) and slow file system events (1020) broken down by user, share and client |
+| Security log | Summary only, not exported: failed logons (4625), lockouts (4740), Kerberos pre-authentication failures (4771), failed NTLM validation (4776) and log clearing (1102), counted by account, source address and status code |
 | Filter trace (optional) | With `-FilterTrace`, a Windows Performance Recorder minifilter trace showing how long each filter driver adds to file operations |
 
 ## How to read the results
@@ -127,6 +129,10 @@ of the same name next to it.
 | `05_FilterDriverVendors.csv`, `05_SecurityAgents.csv` | Filter drivers with vendor, version and file date; agent services with version and start time |
 | `03_VolumeIds.csv` | Volume GUIDs mapped to drive letters, for events that name a volume by GUID |
 | `07_Fsrm.txt`, `10_FsrmEvents.csv` | FSRM configuration, and SRMSVC warnings and errors with the affected volumes |
+| `10_EventLogsRead.csv` | Each log read: whether it exists and is enabled, events read, and whether the 50,000 cap was hit |
+| `10_EventTimeline.csv` | Critical, error and warning events per hour, by log, source and event ID |
+| `10_EventsRaw.csv`, `10_Evtx\` | Every event read, as CSV and as .evtx per log (open in Event Viewer). Not written with `-NoEventExport` |
+| `10_SecuritySummary.csv` | Failed logons, lockouts and log clearing by account, source and status |
 | `10_SmbEventBreakdown.csv` | SMB events 551, 1006, 1016 and 1020 by user, share and client |
 | `11_Counter*.csv`, `11_TopProcesses*.csv` | Counter summary, raw samples and top processes |
 | `11_SmbShareLatency.csv` | Per-share read and write latency, slow-read samples, pending requests and throughput |
@@ -134,7 +140,8 @@ of the same name next to it.
 | `00_Transcript.txt` | Console output of the run |
 
 The output contains server, user and client computer names, share paths, file
-paths of open files and event log text. Review it and send the zip to your
+paths of open files, event log text, and account names and source addresses
+of failed logons. Review it and send the zip to your
 Informanix contact through your agreed secure channel. Do not commit it to this
 public repository.
 
